@@ -227,15 +227,28 @@ public final class CameraManager: NSObject, @unchecked Sendable {
     }
 
     private func configureFrameRate(device: AVCaptureDevice, fps: Int) throws {
-        let clampedFPS = Double(max(15, min(60, fps)))
-        let duration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
+        let desiredFPS = Double(max(15, min(60, fps)))
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
 
-        let supported = device.activeFormat.videoSupportedFrameRateRanges.contains { range in
-            clampedFPS >= range.minFrameRate && clampedFPS <= range.maxFrameRate
+        // If 60 FPS is requested and current preset format tops out at 30 FPS, switch to a matching 60 FPS 720p/1080p format
+        let currentSupports = device.activeFormat.videoSupportedFrameRateRanges.contains {
+            desiredFPS >= $0.minFrameRate && desiredFPS <= $0.maxFrameRate
         }
-        if supported {
+        if !currentSupports && desiredFPS > 30 {
+            let targetWidth: Int32 = (qualityTier == .ultra) ? 1920 : 1280
+            if let fastFormat = device.formats.first(where: { fmt in
+                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                let has60 = fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= desiredFPS }
+                return has60 && dims.width == targetWidth
+            }) {
+                device.activeFormat = fastFormat
+            }
+        }
+
+        if let bestRange = device.activeFormat.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+            let actualFPS = min(max(desiredFPS, bestRange.minFrameRate), bestRange.maxFrameRate)
+            let duration = CMTime(value: 1, timescale: CMTimeScale(actualFPS))
             device.activeVideoMinFrameDuration = duration
             device.activeVideoMaxFrameDuration = duration
         }

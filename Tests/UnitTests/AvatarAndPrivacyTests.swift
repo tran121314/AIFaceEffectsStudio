@@ -15,6 +15,29 @@ final class AvatarAndPrivacyTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<AvatarVertex>.size, 40)
     }
 
+    func testUmeyamaFivePointSimilarityRoundTripAndNoDistortion() {
+        let aligner = UmeyamaAligner()
+        let src5: [SIMD2<Float>] = [
+            SIMD2<Float>(260, 480),
+            SIMD2<Float>(460, 476),
+            SIMD2<Float>(360, 590),
+            SIMD2<Float>(285, 710),
+            SIMD2<Float>(435, 708)
+        ]
+        let m128 = aligner.estimateSimilarity(source5: src5, targetSize: 128)
+        let inv = m128.inverted
+        for pt in src5 {
+            let mapped = m128.apply(pt)
+            let roundTrip = inv.apply(mapped)
+            XCTAssertEqual(roundTrip.x, pt.x, accuracy: 1e-2)
+            XCTAssertEqual(roundTrip.y, pt.y, accuracy: 1e-2)
+        }
+        // Proper similarity matrix must preserve orthogonal equal-norm rows (no fat non-uniform stretching!)
+        let normRow0 = hypot(m128.m00, m128.m01)
+        let normRow1 = hypot(m128.m10, m128.m11)
+        XCTAssertEqual(normRow0, normRow1, accuracy: 1e-5)
+    }
+
     func testCanonicalFaceMorpherExtracts90VerticesAnd154Triangles() {
         let morpher = CanonicalFaceMorpher()
         let lm = NormalizedLandmarkSet(

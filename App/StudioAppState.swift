@@ -7,10 +7,12 @@ import UIKit
 
 @MainActor
 public final class StudioAppState: ObservableObject {
-    @Published public var effectConfig: StudioEffectConfiguration = .default
+    @Published public var effectConfig: StudioEffectConfiguration = .default {
+        didSet { syncConfigToBridge() }
+    }
     @Published public var telemetry: PerformanceTelemetry = .initial
     @Published public var qualityTier: RenderQualityTier = .balanced
-    @Published public var targetFPS: Int = 30
+    @Published public var targetFPS: Int = 60
     @Published public var soundEffectsEnabled: Bool = true {
         didSet { audioEngine.isSoundEffectsEnabled = soundEffectsEnabled }
     }
@@ -19,42 +21,82 @@ public final class StudioAppState: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var storageUsageBytes: Int64 = 0
 
-    public var latestPixelBuffer: CVPixelBuffer?
-    public var latestTrackedFaces: [TrackedFace] = []
-
+    public let renderBridge = RealtimeRenderBridge()
     public let cameraCoordinator = CameraSessionCoordinator()
     public let trackingCoordinator = FaceTrackingCoordinator()
+    public let neuralSwapEngine = NeuralFaceSwapEngine()
     public let metalEngine: MetalRenderingEngine?
     public let photoPipeline: PhotoEffectsPipeline
     public let videoPipeline: VideoProcessingPipeline
     public let audioEngine = StudioAudioEngine()
-    public let customMaskImporter = CustomCharacterMaskImporter()
+    public let customMaskImporter: CustomCharacterMaskImporter
     public let performanceMonitor = PerformanceMonitor()
     public let privacyManager = PrivacyManager.shared
     public let storageManager = LocalStorageManager.shared
     public let modelManager = ModelManager.shared
     public let lifecycleManager = DataLifecycleManager()
 
-    private var frameCounter: Int = 0
-    private var inferenceStride: Int = 1
+    private var telemetryTimer: Timer?
 
     public init() {
         let sharedMetal = MetalRenderingEngine()
         self.metalEngine = sharedMetal
-        let sharedPhoto = PhotoEffectsPipeline(metalEngine: sharedMetal)
+        let importer = CustomCharacterMaskImporter(storage: .shared, neuralEngine: neuralSwapEngine)
+        self.customMaskImporter = importer
+        let sharedPhoto = PhotoEffectsPipeline(
+            customMaskImporter: importer,
+            metalEngine: sharedMetal,
+            neuralEngine: neuralSwapEngine
+        )
         self.photoPipeline = sharedPhoto
         self.videoPipeline = VideoProcessingPipeline(photoPipeline: sharedPhoto)
 
         self.customCharacterMasks = storageManager.loadCustomMasksIndex()
         self.storageUsageBytes = storageManager.totalStorageBytes()
+        syncConfigToBridge()
         wirePipelines()
+        startTelemetryPolling()
+    }
+
+    private func syncConfigToBridge() {
+        var customCG: CGImage?
+        if effectConfig.avatarEffect == .customCharacterMask, let mask = effectConfig.activeCustomMask {
+            customCG = customMaskImporter.loadMaskCGImage(for: mask)
+        }
+        renderBridge.updateConfiguration(effectConfig, customCGImage: customCG)
+    }
+
+    private func startTelemetryPolling() {
+        // Update SwiftUI telemetry UI at 4 Hz (250ms) so @Published never chokes 60 FPS Metal rendering
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let m = self.renderBridge.metrics()
+                self.telemetry.fps = m.fps
+                self.telemetry.renderTimeMs = m.renderMs
+                if m.neuralMs > 0 {
+                    self.telemetry.aiProcessingMs = m.neuralMs
+                }
+                self.telemetry.facesDetected = m.facesCount
+                self.telemetry.droppedFrames = self.cameraCoordinator.droppedFrames
+            }
+        }
     }
 
     private func wirePipelines() {
         cameraCoordinator.onCameraSwitched = { [weak self] _ in
             self?.trackingCoordinator.resetStabilizer()
+            self?.renderBridge.clearNeuralPatch()
         }
 
+        // Direct non-blocking 60 FPS camera handoff:
+        // 1. Immediately publish camera buffer to RealtimeRenderBridge and release camera slot!
+        // 2. Asynchronously trigger drop-if-busy Vision 5-point tracking + ANE InSwapper-128 inference!
+        cameraCoordinator.cameraManager.delegate = nil
+        cameraCoordinator.onFrameReady = nil
+
+        // Hook CameraSessionCoordinator smoothly while releasing frame slots immediately
+        cameraCoordinator.cameraManager.delegate = cameraCoordinator
         cameraCoordinator.onFrameReady = { [weak self] packet in
             guard let self else { return }
             self.handleIncomingCameraPacket(packet)
@@ -64,10 +106,9 @@ public final class StudioAppState: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.telemetry.thermalState = state
-                self.inferenceStride = decision.inferenceStride
                 if state == .serious || state == .critical {
                     self.cameraCoordinator.applyQuality(decision.recommendedQuality, fps: decision.recommendedFPS)
-                    self.statusBanner = "Thermal protection active (\(state == .critical ? "Critical" : "Serious")): adapted quality."
+                    self.statusBanner = "Thermal protection active: adapted quality."
                 }
             }
         }
@@ -81,26 +122,35 @@ public final class StudioAppState: ObservableObject {
     }
 
     private func handleIncomingCameraPacket(_ packet: VideoFramePacket) {
-        frameCounter += 1
-        latestPixelBuffer = packet.pixelBuffer
-        let w = CVPixelBufferGetWidth(packet.pixelBuffer)
-        let h = CVPixelBufferGetHeight(packet.pixelBuffer)
-        telemetry.activeResolution = CGSize(width: w, height: h)
-        telemetry.droppedFrames = cameraCoordinator.droppedFrames
+        // 1. Immediately push raw camera frame to 60 FPS Metal RenderBridge & free camera inflight slot!
+        renderBridge.updateCameraBuffer(packet.pixelBuffer)
+        cameraCoordinator.releaseFrameSlot()
 
-        if frameCounter % max(1, inferenceStride) == 0 {
-            trackingCoordinator.process(packet: packet) { [weak self] faces, aiMs in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.latestTrackedFaces = faces
-                    self.telemetry.aiProcessingMs = aiMs
-                    self.telemetry.facesDetected = faces.count
-                    self.telemetry.trackingSource = faces.first?.source ?? self.trackingCoordinator.capabilities.activeSourceForFrontCamera
-                    self.cameraCoordinator.releaseFrameSlot()
+        let activeConfig = effectConfig
+        let bridge = renderBridge
+        let neural = neuralSwapEngine
+
+        // 2. Non-blocking 5-point landmark tracking (drops immediately if busy -> zero queue lag)
+        trackingCoordinator.processIfIdle(packet: packet) { [weak self] faces, trackMs in
+            bridge.updateTrackedFaces(faces)
+
+            // 3. Non-blocking Apple Neural Engine InSwapper-128 face synthesis (drops if ANE busy)
+            if activeConfig.avatarEffect == .customCharacterMask,
+               let activeMask = activeConfig.activeCustomMask,
+               activeMask.hasNeuralEmbedding,
+               let primaryFace = faces.first {
+                neural.submitRealtimeSwapIfIdle(
+                    pixelBuffer: packet.pixelBuffer,
+                    liveFace: primaryFace,
+                    mask: activeMask
+                ) { patch in
+                    bridge.updateNeuralPatch(patch)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.telemetry.aiProcessingMs = trackMs
                 }
             }
-        } else {
-            cameraCoordinator.releaseFrameSlot()
         }
     }
 
@@ -119,7 +169,8 @@ public final class StudioAppState: ObservableObject {
 
     public func captureLivePhoto() async {
         audioEngine.playShutterClick()
-        guard let buffer = latestPixelBuffer else {
+        let snap = renderBridge.snapshot()
+        guard let buffer = snap.pixelBuffer else {
             statusBanner = "No camera frame available yet."
             return
         }
@@ -129,7 +180,7 @@ public final class StudioAppState: ObservableObject {
         let ui = UIImage(cgImage: cg, scale: 1.0, orientation: .up)
         guard let processed = photoPipeline.renderProcessedPhoto(
             source: ui,
-            faces: latestTrackedFaces,
+            faces: snap.faces,
             effectConfig: effectConfig,
             editParams: PhotoEditParameters(),
             includeWatermark: true
@@ -143,7 +194,7 @@ public final class StudioAppState: ObservableObject {
         }
     }
 
-    /// Imports a face/character image, normalizes EXIF orientation, extracts 90 Delaunay landmarks, and activates live morphing.
+    /// Imports any person/character face, extracts its 512-D ArcFace + emap neural identity on ANE, and activates 60 FPS swap.
     public func importAndActivateCustomCharacter(image: UIImage, name: String) {
         do {
             let imported = try customMaskImporter.importCharacterGraphic(from: image, name: name)
@@ -152,13 +203,14 @@ public final class StudioAppState: ObservableObject {
             if let cg = imported.previewImage.cgImage {
                 metalEngine?.registerCustomMaskTexture(id: imported.mask.id.uuidString, cgImage: cg)
             }
+            renderBridge.clearNeuralPatch()
             effectConfig.activeCustomMask = imported.mask
             effectConfig.avatarEffect = .customCharacterMask
             storageUsageBytes = storageManager.totalStorageBytes()
-            if imported.mask.hasCanonicalLandmarks {
-                statusBanner = "90-Point Face Morph & Relighting active: '\(imported.mask.name)'"
+            if imported.mask.hasNeuralEmbedding {
+                statusBanner = "InSwapper-128 + ArcFace Neural AI Active: '\(imported.mask.name)'"
             } else {
-                statusBanner = "No human landmarks in image — applied '\(imported.mask.name)' as AR mask."
+                statusBanner = "Applied '\(imported.mask.name)' (AR Mask mode)"
             }
         } catch {
             statusBanner = "Import failed: \(error.localizedDescription)"
@@ -166,10 +218,19 @@ public final class StudioAppState: ObservableObject {
     }
 
     public func selectCustomCharacter(_ mask: CustomCharacterMask) {
-        effectConfig.activeCustomMask = mask
+        let upgraded = customMaskImporter.upgradeMaskWithNeuralLatentIfNeeded(mask)
+        if upgraded != mask, let idx = customCharacterMasks.firstIndex(where: { $0.id == mask.id }) {
+            customCharacterMasks[idx] = upgraded
+            try? storageManager.saveCustomMasksIndex(customCharacterMasks)
+        }
+        renderBridge.clearNeuralPatch()
+        effectConfig.activeCustomMask = upgraded
         effectConfig.avatarEffect = .customCharacterMask
-        if let cg = customMaskImporter.loadMaskCGImage(for: mask) {
-            metalEngine?.registerCustomMaskTexture(id: mask.id.uuidString, cgImage: cg)
+        if let cg = customMaskImporter.loadMaskCGImage(for: upgraded) {
+            metalEngine?.registerCustomMaskTexture(id: upgraded.id.uuidString, cgImage: cg)
+        }
+        if upgraded.hasNeuralEmbedding {
+            statusBanner = "InSwapper-128 Neural AI: '\(upgraded.name)'"
         }
     }
 
@@ -177,6 +238,7 @@ public final class StudioAppState: ObservableObject {
         do {
             try lifecycleManager.wipeAllUserData()
             customCharacterMasks.removeAll()
+            renderBridge.clearNeuralPatch()
             if effectConfig.avatarEffect == .customCharacterMask {
                 effectConfig.avatarEffect = .none
                 effectConfig.activeCustomMask = nil

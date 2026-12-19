@@ -19,7 +19,6 @@ private struct PostFXUniformsGPU {
     var padding: Float = 0
 }
 
-// Exact 64-byte layout matching Metal AvatarMaskUniforms
 private struct AvatarMaskUniformsGPU {
     var opacity: Float
     var glowStrength: Float
@@ -33,9 +32,21 @@ private struct AvatarMaskUniformsGPU {
     var colorMatchStrength: Float
 }
 
-/// Core Metal Rendering Engine using CVMetalTextureCache (zero-copy camera texture binding),
-/// deterministic RGBA8 texture upload (zero R/B channel-swap bugs), 90-vertex Delaunay Face Morphing
-/// with live Quotient-Image skin/lighting fusion, and offscreen rendering for Photo/Video export.
+// Exact 48-byte layout matching Metal NeuralSwapUniforms
+private struct NeuralSwapUniformsGPU {
+    var affineRow0: SIMD4<Float>
+    var affineRow1: SIMD4<Float>
+    var opacity: Float
+    var colorMatchStrength: Float
+    var sharpness: Float
+    var featherRadius: Float
+}
+
+/// Core 60 FPS Metal Rendering Engine supporting:
+/// 1. Zero-copy CVMetalTextureCache camera rendering with Aspect-Fill screen alignment.
+/// 2. Real-time 60 FPS Neural InSwapper-128 GPU Reprojection + CAS Sharpening + Skin Pore Detail Injection.
+/// 3. 3D Procedural Avatar Masks & 90-point geometric fallback.
+/// 4. Offscreen full-resolution Metal rendering for Photo Mode & Video Mode export.
 public final class MetalRenderingEngine: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
@@ -44,12 +55,15 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private let texturePool: MetalTexturePool
     private var postFXPipeline: MTLRenderPipelineState?
     private var avatarMaskPipeline: MTLRenderPipelineState?
+    private var neuralSwapPipeline: MTLRenderPipelineState?
 
     private let meshBuilder = FaceMeshBuilder()
     private let faceMorpher = CanonicalFaceMorpher()
+    private let umeyamaAligner = UmeyamaAligner()
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let occlusionHandler = OcclusionHandler()
 
+    private var reusableNeuralTex128: MTLTexture?
     private var maskTextureCache: [String: MTLTexture] = [:]
     private let cacheLock = NSLock()
     private let startTime = CFAbsoluteTimeGetCurrent()
@@ -64,6 +78,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         self.texturePool = MetalTexturePool(device: device)
 
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
+        allocateReusableNeuralTexture()
         buildPipelines()
     }
 
@@ -85,7 +100,6 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         cacheLock.unlock()
     }
 
-    /// Computes Aspect-Fill NDC scaling so camera feed & face mesh align 1:1 without horizontal squishing.
     public static func computeAspectFillScale(cameraWidth: Int, cameraHeight: Int, viewportSize: CGSize) -> SIMD2<Float> {
         let camAspect = Float(max(cameraWidth, 1)) / Float(max(cameraHeight, 1))
         let viewAspect = Float(max(viewportSize.width, 1)) / Float(max(viewportSize.height, 1))
@@ -96,19 +110,17 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         }
     }
 
-    /// Renders a live camera CVPixelBuffer + tracked faces + stylization into an MTKView drawable.
-    public func render(
-        pixelBuffer: CVPixelBuffer,
-        faces: [TrackedFace],
-        configuration: StudioEffectConfiguration,
-        customMaskCGImage: CGImage? = nil,
+    /// Synchronous 60 FPS live render called directly on MTKView's draw callback (zero @MainActor stall).
+    public func renderLiveSnapshot(
+        _ snapshot: RenderFrameSnapshot,
         viewportSize: CGSize,
         to drawable: CAMetalDrawable,
         renderPassDescriptor: MTLRenderPassDescriptor,
         completion: (@Sendable (Double, Bool) -> Void)? = nil
     ) {
         let begin = CFAbsoluteTimeGetCurrent()
-        guard let sourceTexture = makeZeroCopyTexture(from: pixelBuffer),
+        guard let pixelBuffer = snapshot.pixelBuffer,
+              let sourceTexture = makeZeroCopyTexture(from: pixelBuffer),
               let commandBuffer = commandQueue.makeCommandBuffer() else {
             completion?(0, false)
             return
@@ -120,13 +132,21 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             viewportSize: viewportSize
         )
 
+        var activeNeuralTexture: MTLTexture?
+        if let patch = snapshot.neuralPatch,
+           snapshot.configuration.avatarEffect == .customCharacterMask,
+           snapshot.configuration.activeCustomMask?.id == patch.maskID {
+            activeNeuralTexture = uploadNeuralPatch128(patch.rgbaBytes)
+        }
+
         guard encodeRenderPasses(
             commandBuffer: commandBuffer,
             renderPassDescriptor: renderPassDescriptor,
             sourceTexture: sourceTexture,
-            faces: faces,
-            configuration: configuration,
-            customMaskCGImage: customMaskCGImage,
+            faces: snapshot.faces,
+            configuration: snapshot.configuration,
+            customMaskCGImage: snapshot.customMaskCGImage,
+            neuralSwapTexture: activeNeuralTexture,
             aspectScale: aspectScale
         ) else {
             completion?(0, false)
@@ -141,17 +161,27 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         commandBuffer.commit()
     }
 
-    /// Renders a static UIImage or video frame offscreen using the exact same Metal 90-vertex Delaunay Face Morph + Relighting shaders.
+    /// Offscreen full-resolution Metal renderer for Photo Mode & Video Mode (runs Neural InSwapper-128 synchronously if available).
     public func renderOffscreen(
         sourceImage: UIImage,
         faces: [TrackedFace],
         configuration: StudioEffectConfiguration,
-        customMaskCGImage: CGImage? = nil
+        customMaskCGImage: CGImage? = nil,
+        neuralEngine: NeuralFaceSwapEngine? = nil
     ) -> UIImage? {
         let upright = sourceImage.normalizedUpImage(maxDimension: 1920)
         guard let srcCG = upright.cgImage,
               let sourceTexture = makeExactRGBA8Texture(from: srcCG) else {
             return nil
+        }
+
+        var offscreenNeuralTex: MTLTexture?
+        if configuration.avatarEffect == .customCharacterMask,
+           let mask = configuration.activeCustomMask,
+           mask.hasNeuralEmbedding,
+           let primaryFace = faces.first,
+           let swapped = neuralEngine?.swapFaceSync(cgImage: srcCG, face: primaryFace, mask: mask) {
+            offscreenNeuralTex = uploadNeuralPatch128(swapped.rgba128)
         }
 
         let width = sourceTexture.width
@@ -183,6 +213,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             faces: faces,
             configuration: configuration,
             customMaskCGImage: customMaskCGImage,
+            neuralSwapTexture: offscreenNeuralTex,
             aspectScale: SIMD2<Float>(1.0, 1.0)
         ) else {
             return nil
@@ -202,6 +233,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         faces: [TrackedFace],
         configuration: StudioEffectConfiguration,
         customMaskCGImage: CGImage?,
+        neuralSwapTexture: MTLTexture?,
         aspectScale: SIMD2<Float>
     ) -> Bool {
         guard let postFXPipeline,
@@ -228,55 +260,87 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             timeSeconds: elapsed
         )
 
-        // Pass 1: Aspect-Fill Camera Feed + Metal Stylization
+        // Pass 1: Full-HD Aspect-Fill Camera Feed + Stylization
         encoder.setRenderPipelineState(postFXPipeline)
         encoder.setVertexBytes(&quadScale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
         encoder.setFragmentTexture(sourceTexture, index: 0)
         encoder.setFragmentBytes(&postUniforms, length: MemoryLayout<PostFXUniformsGPU>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Pass 2: 90-Vertex Delaunay Face Morph OR 3D Procedural Avatar Mask
-        if configuration.avatarEffect != .none,
-           let maskTex = resolveMaskTexture(configuration: configuration, customCGImage: customMaskCGImage) {
+        guard configuration.avatarEffect != .none else {
+            encoder.endEncoding()
+            return true
+        }
+
+        // Pass 2A: True Neural AI InSwapper-128 GPU Reprojection Pass (60 FPS locked to live 5-point Umeyama pose!)
+        if configuration.avatarEffect == .customCharacterMask,
+           let neuralTex = neuralSwapTexture,
+           let neuralSwapPipeline,
+           let primaryFace,
+           let liveKps5 = umeyamaAligner.extractFiveKeypoints(
+               from: primaryFace,
+               imageWidth: sourceTexture.width,
+               imageHeight: sourceTexture.height
+           ) {
+            let liveM128 = umeyamaAligner.estimateSimilarity(source5: liveKps5, targetSize: 128)
+            let rows = liveM128.normalizedShaderRows(
+                cameraWidth: sourceTexture.width,
+                cameraHeight: sourceTexture.height,
+                patchSize: 128.0
+            )
+            let custom = configuration.activeCustomMask
+            var neuralUniforms = NeuralSwapUniformsGPU(
+                affineRow0: rows.0,
+                affineRow1: rows.1,
+                opacity: custom?.opacity ?? 1.0,
+                colorMatchStrength: custom?.colorMatchStrength ?? 0.45,
+                sharpness: 0.55,
+                featherRadius: custom?.featherRadius ?? 0.16
+            )
+
+            encoder.setRenderPipelineState(neuralSwapPipeline)
+            encoder.setVertexBytes(&quadScale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.setFragmentTexture(neuralTex, index: 0)
+            encoder.setFragmentTexture(sourceTexture, index: 1)
+            encoder.setFragmentBytes(&neuralUniforms, length: MemoryLayout<NeuralSwapUniformsGPU>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+            return true
+        }
+
+        // Pass 2B: 3D Procedural Avatar Masks (or geometric fallback if neural patch not yet ready)
+        let isCustom = configuration.avatarEffect == .customCharacterMask
+        if isCustom, configuration.activeCustomMask?.hasNeuralEmbedding == true {
+            // Wait ~20ms for first ANE neural frame instead of flashing a 2D mesh for 1 frame
+            encoder.endEncoding()
+            return true
+        }
+
+        if let maskTex = resolveMaskTexture(configuration: configuration, customCGImage: customMaskCGImage) {
             encoder.setRenderPipelineState(avatarMaskPipeline)
             encoder.setFragmentTexture(maskTex, index: 0)
             encoder.setFragmentTexture(sourceTexture, index: 1)
 
             let descriptor = AvatarEffectCatalog.descriptor(for: configuration.avatarEffect)
-            let isCustom = configuration.avatarEffect == .customCharacterMask
 
             for face in faces {
                 let occlusion = occlusionHandler.evaluate(for: face, hasDepthBuffer: false)
-
-                let mesh: (vertices: [AvatarVertex], indices: [UInt16])
-                let usedLandmarkMorph: Bool
-
-                if isCustom,
-                   let customMask = configuration.activeCustomMask,
-                   let morphed = faceMorpher.buildMorphedMesh(liveFace: face, mask: customMask, aspectScale: aspectScale) {
-                    mesh = morphed
-                    usedLandmarkMorph = true
-                } else {
-                    let scale = isCustom ? (configuration.activeCustomMask?.scale ?? 1.12) : 1.12
-                    let vOffset = isCustom ? (configuration.activeCustomMask?.verticalOffset ?? 0.0) : 0.0
-                    let warp = isCustom ? (configuration.activeCustomMask?.enableExpressionWarp ?? true) : true
-                    mesh = meshBuilder.buildMesh(
-                        for: face,
-                        scale: scale,
-                        verticalOffset: vOffset,
-                        enableExpressionWarp: warp,
-                        aspectScale: aspectScale
-                    )
-                    usedLandmarkMorph = false
-                }
+                let scale = isCustom ? (configuration.activeCustomMask?.scale ?? 1.12) : 1.12
+                let vOffset = isCustom ? (configuration.activeCustomMask?.verticalOffset ?? 0.0) : 0.0
+                let warp = isCustom ? (configuration.activeCustomMask?.enableExpressionWarp ?? true) : true
+                let mesh = meshBuilder.buildMesh(
+                    for: face,
+                    scale: scale,
+                    verticalOffset: vOffset,
+                    enableExpressionWarp: warp,
+                    aspectScale: aspectScale
+                )
 
                 guard !mesh.vertices.isEmpty, !mesh.indices.isEmpty else { continue }
 
                 let baseOpacity = isCustom ? (configuration.activeCustomMask?.opacity ?? 1.0) : configuration.effectIntensity
-                let effectiveOpacity = usedLandmarkMorph ? baseOpacity : (baseOpacity * occlusion.recommendedMaskOpacityMultiplier)
-
                 var maskUniforms = AvatarMaskUniformsGPU(
-                    opacity: effectiveOpacity,
+                    opacity: baseOpacity * occlusion.recommendedMaskOpacityMultiplier,
                     glowStrength: configuration.glowIntensity,
                     featherRadius: isCustom ? (configuration.activeCustomMask?.featherRadius ?? 0.16) : 0.16,
                     timeSeconds: elapsed,
@@ -284,8 +348,8 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                     accentColor: descriptor?.accentColor ?? SIMD4<Float>(0, 1, 1, 1),
                     isWireframeStyle: (descriptor?.wireframeOverlay ?? false) ? 1 : 0,
                     isCustomImage: isCustom ? 1 : 0,
-                    isLandmarkMorph: usedLandmarkMorph ? 1 : 0,
-                    colorMatchStrength: isCustom ? (configuration.activeCustomMask?.colorMatchStrength ?? 0.82) : 0.0
+                    isLandmarkMorph: 0,
+                    colorMatchStrength: 0.0
                 )
 
                 encoder.setVertexBytes(mesh.vertices, length: MemoryLayout<AvatarVertex>.stride * mesh.vertices.count, index: 0)
@@ -311,7 +375,36 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         return true
     }
 
-    /// Deterministic RGBA8888 texture upload bypassing MTKTextureLoader so R and B channels NEVER swap on iOS.
+    private func allocateReusableNeuralTexture() {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: 128,
+            height: 128,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        reusableNeuralTex128 = device.makeTexture(descriptor: desc)
+    }
+
+    private func uploadNeuralPatch128(_ rgbaBytes: [UInt8]) -> MTLTexture? {
+        guard rgbaBytes.count == 128 * 128 * 4 else { return nil }
+        if reusableNeuralTex128 == nil {
+            allocateReusableNeuralTexture()
+        }
+        guard let tex = reusableNeuralTex128 else { return nil }
+        rgbaBytes.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, 128, 128),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: 128 * 4
+                )
+            }
+        }
+        return tex
+    }
+
     private func makeExactRGBA8Texture(from cgImage: CGImage) -> MTLTexture? {
         let width = cgImage.width
         let height = cgImage.height
@@ -380,7 +473,6 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        // Metal .bgra8Unorm in memory [B, G, R, A] == premultipliedFirst | byteOrder32Little
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         guard let provider = CGDataProvider(data: Data(bgraBytes) as CFData),
               let cgImg = CGImage(
@@ -471,6 +563,23 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             desc.fragmentFunction = fFunc
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
             postFXPipeline = try? device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        if let vFunc = library.makeFunction(name: "fullscreen_quad_vertex"),
+           let fFunc = library.makeFunction(name: "neural_swap_composite_fragment") {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vFunc
+            desc.fragmentFunction = fFunc
+            let attachment = desc.colorAttachments[0]
+            attachment?.pixelFormat = .bgra8Unorm
+            attachment?.isBlendingEnabled = true
+            attachment?.rgbBlendOperation = .add
+            attachment?.alphaBlendOperation = .add
+            attachment?.sourceRGBBlendFactor = .sourceAlpha
+            attachment?.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            attachment?.sourceAlphaBlendFactor = .one
+            attachment?.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            neuralSwapPipeline = try? device.makeRenderPipelineState(descriptor: desc)
         }
 
         if let vFunc = library.makeFunction(name: "avatar_mask_vertex"),

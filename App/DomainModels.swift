@@ -314,7 +314,12 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
     public var hasCanonicalLandmarks: Bool
     public var sourceCanonicalUVs: [SIMD2<Float>]
     public var sourceMouthOpenRatio: Float
+    public var sourceLatent512: [Float]
     public var createdAt: Date
+
+    public var hasNeuralEmbedding: Bool {
+        sourceLatent512.count == 512
+    }
 
     public init(
         id: UUID = UUID(),
@@ -325,11 +330,12 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         verticalOffset: Float = 0.0,
         opacity: Float = 1.0,
         featherRadius: Float = 0.16,
-        colorMatchStrength: Float = 0.80,
+        colorMatchStrength: Float = 0.45,
         enableExpressionWarp: Bool = true,
         hasCanonicalLandmarks: Bool = false,
         sourceCanonicalUVs: [SIMD2<Float>] = [],
         sourceMouthOpenRatio: Float = 0.0,
+        sourceLatent512: [Float] = [],
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -345,13 +351,15 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         self.hasCanonicalLandmarks = hasCanonicalLandmarks
         self.sourceCanonicalUVs = sourceCanonicalUVs
         self.sourceMouthOpenRatio = sourceMouthOpenRatio
+        self.sourceLatent512 = sourceLatent512
         self.createdAt = createdAt
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, imageFileName, anchorCenter, scale, verticalOffset
         case opacity, featherRadius, colorMatchStrength, enableExpressionWarp
-        case hasCanonicalLandmarks, sourceCanonicalUVs, sourceMouthOpenRatio, createdAt
+        case hasCanonicalLandmarks, sourceCanonicalUVs, sourceMouthOpenRatio
+        case sourceLatent512, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -364,11 +372,12 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         verticalOffset = (try? c.decode(Float.self, forKey: .verticalOffset)) ?? 0.0
         opacity = (try? c.decode(Float.self, forKey: .opacity)) ?? 1.0
         featherRadius = (try? c.decode(Float.self, forKey: .featherRadius)) ?? 0.16
-        colorMatchStrength = (try? c.decode(Float.self, forKey: .colorMatchStrength)) ?? 0.80
+        colorMatchStrength = (try? c.decode(Float.self, forKey: .colorMatchStrength)) ?? 0.45
         enableExpressionWarp = (try? c.decode(Bool.self, forKey: .enableExpressionWarp)) ?? true
         hasCanonicalLandmarks = (try? c.decode(Bool.self, forKey: .hasCanonicalLandmarks)) ?? false
         sourceCanonicalUVs = (try? c.decode([SIMD2<Float>].self, forKey: .sourceCanonicalUVs)) ?? []
         sourceMouthOpenRatio = (try? c.decode(Float.self, forKey: .sourceMouthOpenRatio)) ?? 0.0
+        sourceLatent512 = (try? c.decode([Float].self, forKey: .sourceLatent512)) ?? []
         createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
     }
 }

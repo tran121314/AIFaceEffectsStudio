@@ -24,10 +24,12 @@ public final class FaceTrackingCoordinator: @unchecked Sendable {
     private let trackingQueue = DispatchQueue(label: "com.aifaceeffects.tracking", qos: .userInteractive)
     private let visionTracker = VisionFaceTracker()
     private let stabilizer: AdaptiveLandmarkStabilizer
+    private let busyLock = NSLock()
+    private var isTrackingBusy: Bool = false
 
     public let capabilities = DeviceTrackingCapabilities.current
 
-    public init(sensitivity: Float = 0.75) {
+    public init(sensitivity: Float = 0.85) {
         self.stabilizer = AdaptiveLandmarkStabilizer(sensitivity: sensitivity)
     }
 
@@ -41,12 +43,27 @@ public final class FaceTrackingCoordinator: @unchecked Sendable {
         stabilizer.updateSensitivity(sensitivity)
     }
 
-    public func process(
+    /// Non-blocking real-time tracking: drops frame if trackingQueue is currently busy,
+    /// ensuring camera preview always stays locked at 60 FPS without backlog lag.
+    public func processIfIdle(
         packet: VideoFramePacket,
         completion: @escaping @Sendable ([TrackedFace], Double) -> Void
     ) {
+        busyLock.lock()
+        guard !isTrackingBusy else {
+            busyLock.unlock()
+            return
+        }
+        isTrackingBusy = true
+        busyLock.unlock()
+
         trackingQueue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.busyLock.lock()
+                self.isTrackingBusy = false
+                self.busyLock.unlock()
+            }
             let start = CFAbsoluteTimeGetCurrent()
             let rawFaces = self.visionTracker.track(
                 pixelBuffer: packet.pixelBuffer,

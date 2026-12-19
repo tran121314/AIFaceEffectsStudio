@@ -1,4 +1,4 @@
-name: Fast iOS Build (AI Face Effects Studio)
+name: Fast iOS Build (AI Face Effects Studio + CoreML Neural InSwapper)
 
 on:
   push:
@@ -27,6 +27,25 @@ jobs:
           python3 scripts/check_models.py
           python3 scripts/check_licenses.py
 
+      - name: Cache Compiled CoreML Neural Models (ArcFaceLatent + InSwapper128)
+        id: coreml-cache
+        uses: actions/cache@v6
+        with:
+          path: build/CompiledModels
+          key: coreml-ane-inswapper-v1-${{ hashFiles('scripts/build_coreml_models.py') }}
+
+      - name: Set up Python 3.11 for CoreML Conversion (only on cache miss)
+        if: steps.coreml-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Convert, Cross-Validate & Compile CoreML ANE Models (only on cache miss)
+        if: steps.coreml-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install -q "numpy==1.26.4" "torch==2.6.0" "onnx==1.17.0" "onnx2torch==1.5.15" "coremltools==8.3.0" "pillow>=10.0.0"
+          python scripts/build_coreml_models.py
+
       - name: Download XcodeGen Binary (1s) & Generate Xcode Project
         run: |
           curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
@@ -49,10 +68,15 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package Unsigned Payload for Sideload Signing (AltStore / Sideloadly / TrollStore)
+      - name: Bundle Neural CoreML Models & Package IPA Payload
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AIFaceEffectsStudio.app"
           test -d "$APP_PATH"
+          test -d "build/CompiledModels/ArcFaceLatent.mlmodelc"
+          test -d "build/CompiledModels/InSwapper128.mlmodelc"
+          cp -R "build/CompiledModels/ArcFaceLatent.mlmodelc" "$APP_PATH/"
+          cp -R "build/CompiledModels/InSwapper128.mlmodelc" "$APP_PATH/"
+          rm -rf build/Payload
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build

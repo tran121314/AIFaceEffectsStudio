@@ -24,17 +24,20 @@ public final class PhotoEffectsPipeline: @unchecked Sendable {
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let customMaskImporter: CustomCharacterMaskImporter
     private let metalEngine: MetalRenderingEngine?
+    private let neuralEngine: NeuralFaceSwapEngine?
 
     public static let mandatoryWatermarkText = "AI GENERATED EFFECT"
 
     public init(
         stylizationEngine: AIStylizationEngine = AIStylizationEngine(),
         customMaskImporter: CustomCharacterMaskImporter = CustomCharacterMaskImporter(),
-        metalEngine: MetalRenderingEngine? = MetalRenderingEngine()
+        metalEngine: MetalRenderingEngine? = MetalRenderingEngine(),
+        neuralEngine: NeuralFaceSwapEngine? = nil
     ) {
         self.stylizationEngine = stylizationEngine
         self.customMaskImporter = customMaskImporter
         self.metalEngine = metalEngine
+        self.neuralEngine = neuralEngine ?? customMaskImporter.neuralEngine
     }
 
     public func detectFaces(in image: UIImage) -> [TrackedFace] {
@@ -89,7 +92,8 @@ public final class PhotoEffectsPipeline: @unchecked Sendable {
                 sourceImage: adjustedUI,
                 faces: targetFaces,
                 configuration: effectConfig,
-                customMaskCGImage: customCG
+                customMaskCGImage: customCG,
+                neuralEngine: neuralEngine
             )
         }
 

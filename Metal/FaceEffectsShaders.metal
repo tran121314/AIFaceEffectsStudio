@@ -6,13 +6,12 @@ struct QuadVertexOut {
     float2 uv;
 };
 
-// Exact 40-byte (5 x float2) layout matching Swift AvatarVertex
 struct AvatarVertexIn {
     float2 positionNDC;
     float2 uv;
     float2 cameraUV;
-    float2 depthAndAlpha;      // x = depth, y = maskAlpha
-    float2 featureAndMouth;    // x = featureKeepChroma, y = mouthCavity
+    float2 depthAndAlpha;
+    float2 featureAndMouth;
 };
 
 struct AvatarVertexOut {
@@ -26,7 +25,7 @@ struct AvatarVertexOut {
 };
 
 struct PostFXUniforms {
-    int stylizationMode;     // 0: None, 1: Cartoon, 2: Illustration, 3: Anime, 4: NeonOutline, 5: PixelArt, 6: CyberGrade, 7: BGBlur
+    int stylizationMode;
     float effectIntensity;
     float glowIntensity;
     float outlineStrength;
@@ -38,7 +37,6 @@ struct PostFXUniforms {
     float padding;
 };
 
-// Exact 64-byte layout matching Swift AvatarMaskUniformsGPU
 struct AvatarMaskUniforms {
     float opacity;
     float glowStrength;
@@ -50,6 +48,16 @@ struct AvatarMaskUniforms {
     int isCustomImage;
     int isLandmarkMorph;
     float colorMatchStrength;
+};
+
+// 48-byte uniform block for 60 FPS Neural InSwapper-128 GPU Compositing + CAS Sharpening
+struct NeuralSwapUniforms {
+    float4 affineRow0;        // patchUV.x = dot(affineRow0.xy, camUV) + affineRow0.z
+    float4 affineRow1;        // patchUV.y = dot(affineRow1.xy, camUV) + affineRow1.z
+    float opacity;
+    float colorMatchStrength;
+    float sharpness;
+    float featherRadius;
 };
 
 vertex QuadVertexOut fullscreen_quad_vertex(
@@ -64,7 +72,6 @@ vertex QuadVertexOut fullscreen_quad_vertex(
     };
     float2 pos = positions[vid];
     float2 safeScale = max(aspectScale, float2(0.001));
-    // Inverse Aspect-Fill mapping so camera feed has zero stretching and matches landmark NDC 1:1
     float2 uv = float2(
         (pos.x / safeScale.x + 1.0) * 0.5,
         (1.0 - pos.y / safeScale.y) * 0.5
@@ -161,6 +168,89 @@ fragment float4 postfx_stylize_fragment(
     return float4(color, 1.0);
 }
 
+// Real-time 60 FPS Neural InSwapper-128 Compositor:
+// Reprojects the 128x128 neural generator output onto the live 60 FPS tracked 5-point Umeyama matrix,
+// applies Contrast-Adaptive Sharpening + Full-HD Skin Micro-Detail Injection, and feathers seamlessly.
+fragment float4 neural_swap_composite_fragment(
+    QuadVertexOut in [[stage_in]],
+    texture2d<float> neuralTex [[texture(0)]],
+    texture2d<float> cameraTex [[texture(1)]],
+    constant NeuralSwapUniforms& u [[buffer(0)]]
+) {
+    float2 camUV = clamp(in.uv, float2(0.0), float2(1.0));
+    float2 patchUV = float2(
+        dot(u.affineRow0.xy, camUV) + u.affineRow0.z,
+        dot(u.affineRow1.xy, camUV) + u.affineRow1.z
+    );
+
+    if (patchUV.x < 0.03 || patchUV.x > 0.97 || patchUV.y < 0.03 || patchUV.y > 0.97) {
+        return float4(0.0);
+    }
+
+    // Anatomical face oval inside canonical 128x128 InSwapper space
+    // (Eyes sit at y=0.404, x=0.362..0.637; Nose at 0.50,0.56; Mouth at y=0.721)
+    float2 ellip = (patchUV - float2(0.50, 0.555)) / float2(0.365, 0.395);
+    float radialDist = length(ellip);
+    float featherSpan = clamp(u.featherRadius * 1.6, 0.12, 0.42);
+    float ovalMask = 1.0 - smoothstep(1.0 - featherSpan, 1.0, radialDist);
+
+    float borderDist = min(min(patchUV.x, 1.0 - patchUV.x), min(patchUV.y, 1.0 - patchUV.y));
+    float borderGuard = smoothstep(0.03, 0.13, borderDist);
+    float alpha = ovalMask * borderGuard * u.opacity;
+    if (alpha <= 0.002) {
+        return float4(0.0);
+    }
+
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+
+    // 1. 5-Tap Contrast-Adaptive Unsharp Pass on 128x128 neural output
+    constexpr float step128 = 1.0 / 128.0;
+    float3 center = neuralTex.sample(s, patchUV).rgb;
+    float3 nN = neuralTex.sample(s, patchUV + float2(0.0, -step128)).rgb;
+    float3 nS = neuralTex.sample(s, patchUV + float2(0.0,  step128)).rgb;
+    float3 nE = neuralTex.sample(s, patchUV + float2( step128, 0.0)).rgb;
+    float3 nW = neuralTex.sample(s, patchUV + float2(-step128, 0.0)).rgb;
+    float3 neighAvg = (nN + nS + nE + nW) * 0.25;
+    float3 sharpened = clamp(center + (center - neighAvg) * u.sharpness, 0.0, 1.0);
+
+    // 2. Inject subtle high-frequency full-HD skin micro-texture from 1080p live camera
+    float2 camTexel = 1.0 / float2(cameraTex.get_width(), cameraTex.get_height());
+    float3 liveExact = cameraTex.sample(s, camUV).rgb;
+    float3 liveBlurSmall = (
+        cameraTex.sample(s, camUV + float2(-camTexel.x * 2.0, 0.0)).rgb +
+        cameraTex.sample(s, camUV + float2( camTexel.x * 2.0, 0.0)).rgb +
+        cameraTex.sample(s, camUV + float2(0.0, -camTexel.y * 2.0)).rgb +
+        cameraTex.sample(s, camUV + float2(0.0,  camTexel.y * 2.0)).rgb
+    ) * 0.25;
+    float3 microPoreDetail = clamp(liveExact - liveBlurSmall, -0.06, 0.06) * 0.35;
+    float3 rgb = clamp(sharpened + microPoreDetail, 0.0, 1.0);
+
+    // 3. Subtle skin-tone / ambient lighting harmonization (stronger near outer boundary so seams vanish)
+    if (u.colorMatchStrength > 0.01) {
+        float3 neuralLow = (
+            center +
+            neuralTex.sample(s, clamp(patchUV + float2( 0.08,  0.08), 0.05, 0.95)).rgb +
+            neuralTex.sample(s, clamp(patchUV + float2(-0.08,  0.08), 0.05, 0.95)).rgb +
+            neuralTex.sample(s, clamp(patchUV + float2( 0.08, -0.08), 0.05, 0.95)).rgb +
+            neuralTex.sample(s, clamp(patchUV + float2(-0.08, -0.08), 0.05, 0.95)).rgb
+        ) * 0.2;
+
+        float3 liveLow = (
+            liveBlurSmall +
+            cameraTex.sample(s, clamp(camUV + camTexel * float2( 18.0,  18.0), 0.01, 0.99)).rgb +
+            cameraTex.sample(s, clamp(camUV + camTexel * float2(-18.0,  18.0), 0.01, 0.99)).rgb +
+            cameraTex.sample(s, clamp(camUV + camTexel * float2( 18.0, -18.0), 0.01, 0.99)).rgb +
+            cameraTex.sample(s, clamp(camUV + camTexel * float2(-18.0, -18.0), 0.01, 0.99)).rgb
+        ) * 0.2;
+
+        float3 toneRatio = clamp(liveLow / max(neuralLow, float3(0.08)), float3(0.70), float3(1.38));
+        float edgeHarmonize = mix(u.colorMatchStrength * 0.45, min(1.0, u.colorMatchStrength + 0.35), 1.0 - ovalMask);
+        rgb = mix(rgb, clamp(rgb * toneRatio, 0.0, 1.0), edgeHarmonize);
+    }
+
+    return float4(rgb, clamp(alpha, 0.0, 1.0));
+}
+
 vertex AvatarVertexOut avatar_mask_vertex(
     const device AvatarVertexIn* vertices [[buffer(0)]],
     uint vid [[vertex_id]]
@@ -177,7 +267,6 @@ vertex AvatarVertexOut avatar_mask_vertex(
     return out;
 }
 
-// Wide 9-tap low-frequency illumination estimator for Quotient-Image skin & shadow transfer
 static inline float3 sampleSmoothLighting(texture2d<float> tex, sampler s, float2 centerUV, float2 radiusUV) {
     float3 sum = tex.sample(s, centerUV).rgb * 2.0;
     constexpr float2 offsets[8] = {
@@ -204,26 +293,18 @@ fragment float4 avatar_mask_fragment(
     float3 rgb = texSample.rgb;
 
     if (u.isLandmarkMorph != 0) {
-        // Real-time 90-vertex Delaunay Face Morph with Quotient-Image Skin Tone & Room Lighting Fusion
         float matchWeight = clamp(u.colorMatchStrength, 0.0, 1.0);
         if (matchWeight > 0.005) {
             float3 srcLow = sampleSmoothLighting(maskTex, s, in.uv, float2(0.055, 0.055));
             float3 liveLow = sampleSmoothLighting(cameraTex, s, in.cameraUV, float2(0.032, 0.032));
-
-            // Full RGB quotient matches both skin chrominance and 3D room shadow gradients
             float3 colorRatio = clamp(liveLow / max(srcLow, float3(0.075)), float3(0.45), float3(1.85));
-            // Scalar luminance ratio keeps eye sclera & iris natural without tinting eye whites
             float lumRatio = clamp(luminance(liveLow) / max(luminance(srcLow), 0.075), 0.55, 1.65);
-
             float3 effectiveRatio = mix(colorRatio, float3(lumRatio), clamp(in.featureKeepChroma, 0.0, 1.0));
             float3 relit = clamp(rgb * effectiveRatio, 0.0, 1.0);
-
-            // Strengthen color fusion automatically toward outer jawline/forehead edge so seams vanish completely
             float edgeBoost = mix(1.0, min(1.0, matchWeight + 0.25), 1.0 - clamp(in.maskAlpha, 0.0, 1.0));
             rgb = mix(rgb, relit, clamp(matchWeight * edgeBoost, 0.0, 1.0));
         }
 
-        // Natural oral cavity blending when live user opens mouth wider than source photo
         if (in.mouthCavity > 0.02) {
             float3 liveMouth = cameraTex.sample(s, in.cameraUV).rgb;
             rgb = mix(rgb, liveMouth, clamp(in.mouthCavity, 0.0, 0.92));
@@ -233,7 +314,6 @@ fragment float4 avatar_mask_fragment(
         return float4(rgb, clamp(smoothContourAlpha * u.opacity, 0.0, 1.0));
     }
 
-    // Procedural 3D / Sticker AR Mask mode
     float2 centered = (in.uv - 0.5) * 2.0;
     float radial = length(centered);
     float feather = clamp((1.0 - radial) / max(u.featherRadius, 0.05), 0.0, 1.0);

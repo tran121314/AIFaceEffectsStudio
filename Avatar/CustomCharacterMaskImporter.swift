@@ -4,22 +4,26 @@ import CoreGraphics
 import simd
 
 /// Imports user-selected character/face images, normalizes EXIF orientation upright,
-/// detects exact 90 canonical facial landmarks for true Delaunay mesh face morphing,
-/// and crops a clean high-resolution 1024x1024 texture with zero background border artifacts.
+/// extracts the 512-D ArcFace + `emap` neural identity latent vector via `NeuralFaceSwapEngine`
+/// (with 90-point geometric fallback for non-neural environments), and saves a clean 1024x1024 crop.
 public final class CustomCharacterMaskImporter: @unchecked Sendable {
     private let visionTracker = VisionFaceTracker()
     private let morpher = CanonicalFaceMorpher()
     private let storage: LocalStorageManager
+    public let neuralEngine: NeuralFaceSwapEngine
 
-    public init(storage: LocalStorageManager = .shared) {
+    public init(
+        storage: LocalStorageManager = .shared,
+        neuralEngine: NeuralFaceSwapEngine = NeuralFaceSwapEngine()
+    ) {
         self.storage = storage
+        self.neuralEngine = neuralEngine
     }
 
     public func importCharacterGraphic(
         from image: UIImage,
         name: String
     ) throws -> (mask: CustomCharacterMask, previewImage: UIImage) {
-        // 1. Always normalize iOS EXIF orientation (.right/.left/.down) to upright (.up) first!
         let uprightImage = image.normalizedUpImage(maxDimension: 1800)
         guard let uprightCG = uprightImage.cgImage else {
             throw NSError(domain: "CustomCharacterMaskImporter", code: -1, userInfo: [
@@ -27,7 +31,6 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
             ])
         }
 
-        // 2. Detect faces on the upright image and pick the largest face if multiple exist
         let initialFaces = visionTracker.detect(in: uprightCG, orientation: .up)
         let primaryFace = initialFaces.max { a, b in
             (a.boundingBox.width * a.boundingBox.height) < (b.boundingBox.width * b.boundingBox.height)
@@ -35,7 +38,6 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
 
         let cropNormalized: CGRect
         if let face = primaryFace {
-            // Generous padding around face so forehead dome & chin contour fit inside [0...1] with room for blur sampling
             let padX = face.boundingBox.width * 0.42
             let padTop = face.boundingBox.height * 0.52
             let padBottom = face.boundingBox.height * 0.35
@@ -50,8 +52,6 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
             cropNormalized = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
         }
 
-        // 3. Render clean upright 1024x1024 texture WITHOUT cutting a black oval into the texture
-        // (Delaunay contour alpha [0..<24] cuts out 100% of background cleanly without dark edge fringes!)
         let preparedImage = renderUprightFaceCrop(
             cgImage: uprightCG,
             normalizedCrop: cropNormalized,
@@ -59,21 +59,27 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
             keepAlphaForSticker: primaryFace == nil
         )
 
-        // 4. Extract high-precision 90 canonical UV landmarks directly on the 1024x1024 cropped image
         var canonicalUVs: [SIMD2<Float>] = []
         var hasLandmarks = false
         var mouthOpenRatio: Float = 0.0
+        var latent512: [Float] = []
 
         if let croppedCG = preparedImage.cgImage {
             let cropFaces = visionTracker.detect(in: croppedCG, orientation: .up)
             let bestCropFace = cropFaces.max { a, b in
                 (a.boundingBox.width * a.boundingBox.height) < (b.boundingBox.width * b.boundingBox.height)
             }
-            if let bestCropFace,
-               let extracted90 = morpher.extractCanonical90Points(from: bestCropFace, featherInset: 0.16) {
-                canonicalUVs = extracted90
-                hasLandmarks = true
-                mouthOpenRatio = bestCropFace.expressions.jawOpen
+            if let bestCropFace {
+                // 1. Primary AI Path: Extract 512-D ArcFace + emap identity latent vector for InSwapper-128 ANE
+                if let extractedLatent = neuralEngine.extractSourceLatent(cgImage: croppedCG, face: bestCropFace) {
+                    latent512 = extractedLatent
+                }
+                // 2. Also store 90 canonical UVs as instant fallback before first ANE frame arrives
+                if let extracted90 = morpher.extractCanonical90Points(from: bestCropFace, featherInset: 0.16) {
+                    canonicalUVs = extracted90
+                    hasLandmarks = true
+                    mouthOpenRatio = bestCropFace.expressions.jawOpen
+                }
             }
         }
 
@@ -82,20 +88,37 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
 
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let mask = CustomCharacterMask(
-            name: cleanName.isEmpty ? "Face Morph" : cleanName,
+            name: cleanName.isEmpty ? "AI Face" : cleanName,
             imageFileName: fileName,
             anchorCenter: SIMD2<Float>(0.5, 0.5),
             scale: 1.0,
             verticalOffset: 0.0,
             opacity: 1.0,
             featherRadius: 0.16,
-            colorMatchStrength: hasLandmarks ? 0.82 : 0.0,
+            colorMatchStrength: 0.45,
             enableExpressionWarp: true,
             hasCanonicalLandmarks: hasLandmarks,
             sourceCanonicalUVs: canonicalUVs,
-            sourceMouthOpenRatio: mouthOpenRatio
+            sourceMouthOpenRatio: mouthOpenRatio,
+            sourceLatent512: latent512
         )
         return (mask, preparedImage)
+    }
+
+    /// Backfills the 512-D ArcFace neural embedding for previously imported masks if missing.
+    public func upgradeMaskWithNeuralLatentIfNeeded(_ mask: CustomCharacterMask) -> CustomCharacterMask {
+        guard !mask.hasNeuralEmbedding,
+              let cg = loadMaskCGImage(for: mask) else {
+            return mask
+        }
+        let faces = visionTracker.detect(in: cg, orientation: .up)
+        guard let best = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }),
+              let latent = neuralEngine.extractSourceLatent(cgImage: cg, face: best) else {
+            return mask
+        }
+        var updated = mask
+        updated.sourceLatent512 = latent
+        return updated
     }
 
     public func loadMaskCGImage(for mask: CustomCharacterMask) -> CGImage? {

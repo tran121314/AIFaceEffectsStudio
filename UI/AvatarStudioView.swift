@@ -41,9 +41,9 @@ public struct AvatarStudioView: View {
                                                 .font(.caption.bold())
                                                 .foregroundColor(.white)
                                                 .lineLimit(1)
-                                            Text(mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker")
-                                                .font(.caption2)
-                                                .foregroundColor(mask.hasCanonicalLandmarks ? .green : .orange)
+                                            Text(mask.hasNeuralEmbedding ? "InSwapper AI" : (mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker"))
+                                                .font(.caption2.bold())
+                                                .foregroundColor(mask.hasNeuralEmbedding ? .cyan : (mask.hasCanonicalLandmarks ? .green : .orange))
                                         }
                                         .padding(10)
                                         .background(
