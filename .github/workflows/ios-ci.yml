@@ -19,7 +19,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify project, models & licenses (1s)
         run: |
@@ -27,19 +27,13 @@ jobs:
           python3 scripts/check_models.py
           python3 scripts/check_licenses.py
 
-      - name: Cache & Install XcodeGen
-        uses: actions/cache@v4
-        id: xcodegen-cache
-        with:
-          path: /opt/homebrew/Cellar/xcodegen
-          key: ${{ runner.os }}-xcodegen
-
-      - name: Install XcodeGen if not cached
-        if: steps.xcodegen-cache.outputs.cache-hit != 'true'
-        run: brew install xcodegen
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
+      - name: Download XcodeGen Binary (1s) & Generate Xcode Project
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          rm -rf /tmp/xcodegen_pkg
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_pkg
+          chmod +x /tmp/xcodegen_pkg/xcodegen/bin/xcodegen
+          /tmp/xcodegen_pkg/xcodegen/bin/xcodegen generate
 
       - name: Fast Release Build (arm64 iOS)
         run: |
@@ -66,7 +60,7 @@ jobs:
           ls -lh AIFaceEffectsStudio-Unsigned-Sideload.ipa
 
       - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: AIFaceEffectsStudio-Unsigned-IPA
           path: build/AIFaceEffectsStudio-Unsigned-Sideload.ipa
