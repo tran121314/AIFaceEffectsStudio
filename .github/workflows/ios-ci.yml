@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/CompiledModels
-          key: coreml-ane-inswapper-v1-${{ hashFiles('scripts/build_coreml_models.py') }}
+          key: coreml-ane-inswapper-v2-${{ hashFiles('scripts/build_coreml_models.py') }}
 
       - name: Set up Python 3.11 for CoreML Conversion (only on cache miss)
         if: steps.coreml-cache.outputs.cache-hit != 'true'
@@ -43,7 +43,7 @@ jobs:
       - name: Convert, Cross-Validate & Compile CoreML ANE Models (only on cache miss)
         if: steps.coreml-cache.outputs.cache-hit != 'true'
         run: |
-          python -m pip install -q "numpy==1.26.4" "torch==2.6.0" "onnx==1.17.0" "onnx2torch==1.5.15" "coremltools==8.3.0" "pillow>=10.0.0"
+          python -m pip install -q "numpy==1.26.4" "torch==2.5.0" "onnx==1.17.0" "onnx2torch==1.5.15" "coremltools==8.3.0" "pillow>=10.0.0"
           python scripts/build_coreml_models.py
 
       - name: Download XcodeGen Binary (1s) & Generate Xcode Project
