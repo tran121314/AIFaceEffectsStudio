@@ -15,27 +15,31 @@ public struct PhotoEditParameters: Equatable, Sendable {
     public init() {}
 }
 
-/// Offline Photo Mode processor: Face detection, mask/custom character overlay,
-/// stylization, color adjustments, crop/rotate, and mandatory "AI GENERATED EFFECT" watermark.
-/// Never overwrites the original user photo.
+/// Offline Photo Mode processor: Normalizes EXIF orientation, runs Vision face detection,
+/// renders 90-vertex Metal Delaunay Face Morph + Quotient-Image Relighting (with CoreImage fallback),
+/// applies color adjustments, crop/rotate, and mandatory "AI GENERATED EFFECT" watermark.
 public final class PhotoEffectsPipeline: @unchecked Sendable {
     private let visionTracker = VisionFaceTracker()
     private let stylizationEngine: AIStylizationEngine
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let customMaskImporter: CustomCharacterMaskImporter
+    private let metalEngine: MetalRenderingEngine?
 
     public static let mandatoryWatermarkText = "AI GENERATED EFFECT"
 
     public init(
         stylizationEngine: AIStylizationEngine = AIStylizationEngine(),
-        customMaskImporter: CustomCharacterMaskImporter = CustomCharacterMaskImporter()
+        customMaskImporter: CustomCharacterMaskImporter = CustomCharacterMaskImporter(),
+        metalEngine: MetalRenderingEngine? = MetalRenderingEngine()
     ) {
         self.stylizationEngine = stylizationEngine
         self.customMaskImporter = customMaskImporter
+        self.metalEngine = metalEngine
     }
 
     public func detectFaces(in image: UIImage) -> [TrackedFace] {
-        guard let cg = image.cgImage else { return [] }
+        let upright = image.normalizedUpImage(maxDimension: 1920)
+        guard let cg = upright.cgImage else { return [] }
         return visionTracker.detect(in: cg, orientation: .up)
     }
 
@@ -46,89 +50,66 @@ public final class PhotoEffectsPipeline: @unchecked Sendable {
         editParams: PhotoEditParameters,
         includeWatermark: Bool = true
     ) -> UIImage? {
-        guard let baseCG = source.cgImage else { return nil }
+        let uprightSource = source.normalizedUpImage(maxDimension: 1920)
+        guard let baseCG = uprightSource.cgImage else { return nil }
+
+        let targetFaces: [TrackedFace]
+        if let idx = editParams.selectedFaceIndex, faces.indices.contains(idx) {
+            targetFaces = [faces[idx]]
+        } else {
+            targetFaces = faces
+        }
+
+        // 1. Pre-adjust brightness/contrast/saturation via CoreImage
         var ciImage = CIImage(cgImage: baseCG)
+        if editParams.brightness != 0.0 || editParams.contrast != 1.0 || editParams.saturation != 1.0 {
+            ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
+                "inputBrightness": editParams.brightness,
+                "inputContrast": editParams.contrast,
+                "inputSaturation": editParams.saturation
+            ])
+        }
 
-        // 1. Color adjustments
-        ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
-            "inputBrightness": editParams.brightness,
-            "inputContrast": editParams.contrast,
-            "inputSaturation": editParams.saturation
-        ])
-
-        // 2. Stylization
-        let primaryBox = faces.first?.boundingBox
-        ciImage = stylizationEngine.stylize(
-            image: ciImage,
-            mode: effectConfig.stylization,
-            intensity: effectConfig.effectIntensity,
-            faceBoundingBox: primaryBox
-        )
-
-        guard let stylizedCG = stylizationEngine.renderToCGImage(ciImage) else {
+        guard let adjustedCG = stylizationEngine.renderToCGImage(ciImage) else {
             return nil
         }
+        let adjustedUI = UIImage(cgImage: adjustedCG, scale: 1.0, orientation: .up)
 
-        // 3. Composite Avatar / Custom Character Mask onto selected (or all) detected faces
-        let size = CGSize(width: stylizedCG.width, height: stylizedCG.height)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        let composited = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            let cg = ctx.cgContext
-            UIImage(cgImage: stylizedCG).draw(in: CGRect(origin: .zero, size: size))
+        // 2. Primary Path: Render via Metal 90-Vertex Delaunay Face Morph + Relighting + Stylization
+        let customCG: CGImage?
+        if effectConfig.avatarEffect == .customCharacterMask, let custom = effectConfig.activeCustomMask {
+            customCG = customMaskImporter.loadMaskCGImage(for: custom)
+        } else {
+            customCG = nil
+        }
 
-            let maskCG: CGImage?
-            if effectConfig.avatarEffect == .customCharacterMask, let custom = effectConfig.activeCustomMask {
-                maskCG = customMaskImporter.loadMaskCGImage(for: custom)
-            } else {
-                maskCG = maskGenerator.textureImage(for: effectConfig.avatarEffect)
-            }
+        var composited: UIImage?
+        if let metalEngine {
+            composited = metalEngine.renderOffscreen(
+                sourceImage: adjustedUI,
+                faces: targetFaces,
+                configuration: effectConfig,
+                customMaskCGImage: customCG
+            )
+        }
 
-            if let maskCG {
-                let targetFaces: [TrackedFace]
-                if let idx = editParams.selectedFaceIndex, faces.indices.contains(idx) {
-                    targetFaces = [faces[idx]]
-                } else {
-                    targetFaces = faces
-                }
-
-                let maskUI = UIImage(cgImage: maskCG)
-                let scaleFactor = effectConfig.avatarEffect == .customCharacterMask
-                    ? CGFloat(effectConfig.activeCustomMask?.scale ?? 1.18)
-                    : 1.12
-                let opacity = effectConfig.avatarEffect == .customCharacterMask
-                    ? CGFloat(effectConfig.activeCustomMask?.opacity ?? 0.96)
-                    : CGFloat(effectConfig.effectIntensity)
-
-                for face in targetFaces {
-                    let box = face.boundingBox
-                    let faceRect = CGRect(
-                        x: box.origin.x * size.width,
-                        y: box.origin.y * size.height,
-                        width: box.size.width * size.width,
-                        height: box.size.height * size.height
-                    )
-                    let scaledW = faceRect.width * scaleFactor
-                    let scaledH = faceRect.height * scaleFactor
-                    let drawRect = CGRect(
-                        x: faceRect.midX - scaledW * 0.5,
-                        y: faceRect.midY - scaledH * 0.5,
-                        width: scaledW,
-                        height: scaledH
-                    )
-
-                    cg.saveGState()
-                    cg.translateBy(x: drawRect.midX, y: drawRect.midY)
-                    cg.rotate(by: CGFloat(face.headPose.roll))
-                    let centered = CGRect(x: -scaledW * 0.5, y: -scaledH * 0.5, width: scaledW, height: scaledH)
-                    maskUI.draw(in: centered, blendMode: .normal, alpha: opacity)
-                    cg.restoreGState()
-                }
+        // 3. Fallback Path (if running in headless CI without Metal device)
+        if composited == nil {
+            let stylizedCI = stylizationEngine.stylize(
+                image: CIImage(cgImage: adjustedCG),
+                mode: effectConfig.stylization,
+                intensity: effectConfig.effectIntensity,
+                faceBoundingBox: targetFaces.first?.boundingBox
+            )
+            if let fallbackCG = stylizationEngine.renderToCGImage(stylizedCI) {
+                composited = UIImage(cgImage: fallbackCG, scale: 1.0, orientation: .up)
             }
         }
 
+        guard let baseOutput = composited else { return nil }
+
         // 4. Crop & Rotate
-        var finalImage = applyCropAndRotation(composited, params: editParams)
+        var finalImage = applyCropAndRotation(baseOutput, params: editParams)
 
         // 5. Mandatory Export Watermark ("AI GENERATED EFFECT")
         if includeWatermark {
@@ -162,7 +143,7 @@ public final class PhotoEffectsPipeline: @unchecked Sendable {
         let croppedCG = cg.cropping(to: cropRect) ?? cg
         let turns = ((params.rotationQuarterTurns % 4) + 4) % 4
         if turns == 0 {
-            return UIImage(cgImage: croppedCG)
+            return UIImage(cgImage: croppedCG, scale: 1.0, orientation: .up)
         }
 
         let srcSize = CGSize(width: croppedCG.width, height: croppedCG.height)
@@ -173,7 +154,8 @@ public final class PhotoEffectsPipeline: @unchecked Sendable {
             let cgCtx = ctx.cgContext
             cgCtx.translateBy(x: dstSize.width * 0.5, y: dstSize.height * 0.5)
             cgCtx.rotate(by: CGFloat(turns) * (.pi * 0.5))
-            UIImage(cgImage: croppedCG).draw(in: CGRect(x: -srcSize.width * 0.5, y: -srcSize.height * 0.5, width: srcSize.width, height: srcSize.height))
+            UIImage(cgImage: croppedCG, scale: 1.0, orientation: .up)
+                .draw(in: CGRect(x: -srcSize.width * 0.5, y: -srcSize.height * 0.5, width: srcSize.width, height: srcSize.height))
         }
     }
 

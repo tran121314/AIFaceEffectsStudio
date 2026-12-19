@@ -1,32 +1,52 @@
 import Foundation
 import simd
 
+/// 40-byte (5 x SIMD2<Float>, 8-byte aligned) GPU vertex layout shared identically with Metal.
 public struct AvatarVertex {
     public var positionNDC: SIMD2<Float>
     public var uv: SIMD2<Float>
-    public var depth: Float
-    public var maskAlpha: Float
+    public var cameraUV: SIMD2<Float>
+    public var depthAndAlpha: SIMD2<Float>      // x = depth, y = maskAlpha
+    public var featureAndMouth: SIMD2<Float>    // x = featureKeepChroma, y = mouthCavity
 
-    public init(positionNDC: SIMD2<Float>, uv: SIMD2<Float>, depth: Float, maskAlpha: Float) {
+    public var depth: Float {
+        get { depthAndAlpha.x }
+        set { depthAndAlpha.x = newValue }
+    }
+
+    public var maskAlpha: Float {
+        get { depthAndAlpha.y }
+        set { depthAndAlpha.y = newValue }
+    }
+
+    public init(
+        positionNDC: SIMD2<Float>,
+        uv: SIMD2<Float>,
+        cameraUV: SIMD2<Float> = SIMD2<Float>(0.5, 0.5),
+        depth: Float,
+        maskAlpha: Float,
+        featureKeepChroma: Float = 0.0,
+        mouthCavity: Float = 0.0
+    ) {
         self.positionNDC = positionNDC
         self.uv = uv
-        self.depth = depth
-        self.maskAlpha = maskAlpha
+        self.cameraUV = cameraUV
+        self.depthAndAlpha = SIMD2<Float>(depth, maskAlpha)
+        self.featureAndMouth = SIMD2<Float>(featureKeepChroma, mouthCavity)
     }
 }
 
 /// Builds a smooth, expression-driven 2D/3D projected face mesh in Metal NDC coordinates
-/// with UV coordinates, head-pose rotation, blink/jaw/smile deformation, and edge feathering.
+/// for procedural 3D/AR masks and non-human sticker graphics.
 public struct FaceMeshBuilder: Sendable {
-    private let normalizer = OrientationNormalizer()
-
     public init() {}
 
     public func buildMesh(
         for face: TrackedFace,
         scale: Float = 1.12,
         verticalOffset: Float = 0.0,
-        enableExpressionWarp: Bool = true
+        enableExpressionWarp: Bool = true,
+        aspectScale: SIMD2<Float> = SIMD2<Float>(1.0, 1.0)
     ) -> (vertices: [AvatarVertex], indices: [UInt16]) {
         let cols = 12
         let rows = 12
@@ -43,7 +63,6 @@ public struct FaceMeshBuilder: Sendable {
         let yawSkew = sin(face.headPose.yaw) * 0.22
         let pitchSkew = sin(face.headPose.pitch) * 0.18
 
-        // Suppress synthetic expression animation when confidence is too low
         let exprWeight: Float = (enableExpressionWarp && face.expressions.confidence >= 0.30) ? 1.0 : 0.0
         let jawOpen = face.expressions.jawOpen * exprWeight
         let smile = face.expressions.averageSmile * exprWeight
@@ -61,24 +80,19 @@ public struct FaceMeshBuilder: Sendable {
                 var lx = (u - 0.5) * 2.0
                 var ly = (v - 0.5) * 2.0
 
-                // Perspective foreshortening from yaw & pitch
                 let zDome = max(0, 1.0 - (lx * lx + ly * ly) * 0.55)
                 lx += yawSkew * zDome
                 ly += pitchSkew * zDome
 
-                // Expression-driven local mesh deformation
-                // 1. Jaw drop (lower half)
                 if v > 0.62 {
                     let t = (v - 0.62) / 0.38
                     ly += jawOpen * 0.32 * t
                     lx *= (1.0 + smile * 0.12 * t)
                 }
-                // 2. Eyebrow raise (upper region)
                 if v < 0.34 {
                     let t = (0.34 - v) / 0.34
                     ly -= browUp * 0.14 * t
                 }
-                // 3. Eye blink pinch around left eye (u ~ 0.33, v ~ 0.38) and right eye (u ~ 0.67, v ~ 0.38)
                 let distLE = hypot(u - 0.33, v - 0.38)
                 if distLE < 0.14 {
                     let pull = (1.0 - distLE / 0.14) * leftBlink * 0.08
@@ -90,20 +104,23 @@ public struct FaceMeshBuilder: Sendable {
                     ly += (v < 0.38 ? pull : -pull)
                 }
 
-                // Rotate around face center by head roll
                 let rx = lx * halfW * cosR - ly * halfH * sinR
                 let ry = lx * halfW * sinR + ly * halfH * cosR
 
-                let normPt = SIMD2<Float>(cx + rx, cy + ry)
-                let ndc = normalizer.toMetalNDC(normPt)
+                let camU = cx + rx
+                let camV = cy + ry
+                let ndc = SIMD2<Float>(
+                    (camU * 2.0 - 1.0) * aspectScale.x,
+                    (1.0 - camV * 2.0) * aspectScale.y
+                )
 
-                // Elliptical feather mask so mask edges blend naturally without hard rectangles
                 let radial = hypot((u - 0.5) * 2.0, (v - 0.5) * 2.0)
                 let alpha = max(0.0, min(1.0, (1.05 - radial) / 0.25))
 
                 vertices.append(AvatarVertex(
                     positionNDC: ndc,
                     uv: SIMD2<Float>(u, v),
+                    cameraUV: SIMD2<Float>(min(max(camU, 0), 1), min(max(camV, 0), 1)),
                     depth: zDome,
                     maskAlpha: alpha
                 ))

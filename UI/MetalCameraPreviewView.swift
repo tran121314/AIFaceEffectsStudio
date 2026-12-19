@@ -42,6 +42,7 @@ public struct MetalCameraPreviewView: UIViewRepresentable {
                   let rpd = view.currentRenderPassDescriptor else {
                 return
             }
+            let viewportSize = view.drawableSize
 
             Task { @MainActor [weak self] in
                 guard let self,
@@ -62,6 +63,7 @@ public struct MetalCameraPreviewView: UIViewRepresentable {
                     faces: faces,
                     configuration: config,
                     customMaskCGImage: customCG,
+                    viewportSize: viewportSize,
                     to: drawable,
                     renderPassDescriptor: rpd
                 ) { [weak self] renderMs, _ in

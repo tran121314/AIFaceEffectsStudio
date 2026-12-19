@@ -19,15 +19,14 @@ public final class StudioAppState: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var storageUsageBytes: Int64 = 0
 
-    // Latest live frame data consumed by MetalCameraPreviewView
     public var latestPixelBuffer: CVPixelBuffer?
     public var latestTrackedFaces: [TrackedFace] = []
 
     public let cameraCoordinator = CameraSessionCoordinator()
     public let trackingCoordinator = FaceTrackingCoordinator()
-    public let metalEngine = MetalRenderingEngine()
-    public let photoPipeline = PhotoEffectsPipeline()
-    public let videoPipeline = VideoProcessingPipeline()
+    public let metalEngine: MetalRenderingEngine?
+    public let photoPipeline: PhotoEffectsPipeline
+    public let videoPipeline: VideoProcessingPipeline
     public let audioEngine = StudioAudioEngine()
     public let customMaskImporter = CustomCharacterMaskImporter()
     public let performanceMonitor = PerformanceMonitor()
@@ -40,6 +39,12 @@ public final class StudioAppState: ObservableObject {
     private var inferenceStride: Int = 1
 
     public init() {
+        let sharedMetal = MetalRenderingEngine()
+        self.metalEngine = sharedMetal
+        let sharedPhoto = PhotoEffectsPipeline(metalEngine: sharedMetal)
+        self.photoPipeline = sharedPhoto
+        self.videoPipeline = VideoProcessingPipeline(photoPipeline: sharedPhoto)
+
         self.customCharacterMasks = storageManager.loadCustomMasksIndex()
         self.storageUsageBytes = storageManager.totalStorageBytes()
         wirePipelines()
@@ -83,7 +88,6 @@ public final class StudioAppState: ObservableObject {
         telemetry.activeResolution = CGSize(width: w, height: h)
         telemetry.droppedFrames = cameraCoordinator.droppedFrames
 
-        // Adaptive inference stride under thermal load
         if frameCounter % max(1, inferenceStride) == 0 {
             trackingCoordinator.process(packet: packet) { [weak self] faces, aiMs in
                 Task { @MainActor in
@@ -122,7 +126,7 @@ public final class StudioAppState: ObservableObject {
         let ci = CIImage(cvPixelBuffer: buffer)
         let ctx = CIContext()
         guard let cg = ctx.createCGImage(ci, from: ci.extent) else { return }
-        let ui = UIImage(cgImage: cg)
+        let ui = UIImage(cgImage: cg, scale: 1.0, orientation: .up)
         guard let processed = photoPipeline.renderProcessedPhoto(
             source: ui,
             faces: latestTrackedFaces,
@@ -139,7 +143,7 @@ public final class StudioAppState: ObservableObject {
         }
     }
 
-    /// Imports a fictional character image, auto-maps it to a face mask, persists it, and activates it immediately.
+    /// Imports a face/character image, normalizes EXIF orientation, extracts 90 Delaunay landmarks, and activates live morphing.
     public func importAndActivateCustomCharacter(image: UIImage, name: String) {
         do {
             let imported = try customMaskImporter.importCharacterGraphic(from: image, name: name)
@@ -151,7 +155,11 @@ public final class StudioAppState: ObservableObject {
             effectConfig.activeCustomMask = imported.mask
             effectConfig.avatarEffect = .customCharacterMask
             storageUsageBytes = storageManager.totalStorageBytes()
-            statusBanner = "Character '\(imported.mask.name)' mapped onto face!"
+            if imported.mask.hasCanonicalLandmarks {
+                statusBanner = "90-Point Face Morph & Relighting active: '\(imported.mask.name)'"
+            } else {
+                statusBanner = "No human landmarks in image — applied '\(imported.mask.name)' as AR mask."
+            }
         } catch {
             statusBanner = "Import failed: \(error.localizedDescription)"
         }

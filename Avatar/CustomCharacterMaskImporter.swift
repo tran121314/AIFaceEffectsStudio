@@ -3,11 +3,12 @@ import UIKit
 import CoreGraphics
 import simd
 
-/// Imports user-supplied fictional/cartoon/anime character images and automatically detects
-/// the character face region (via Vision) to crop, feather, and map it as a live AR face mask.
-/// Strictly for fictional/licensed character graphics; never computes or stores identity embeddings.
+/// Imports user-selected character/face images, normalizes EXIF orientation upright,
+/// detects exact 90 canonical facial landmarks for true Delaunay mesh face morphing,
+/// and crops a clean high-resolution 1024x1024 texture with zero background border artifacts.
 public final class CustomCharacterMaskImporter: @unchecked Sendable {
     private let visionTracker = VisionFaceTracker()
+    private let morpher = CanonicalFaceMorpher()
     private let storage: LocalStorageManager
 
     public init(storage: LocalStorageManager = .shared) {
@@ -18,75 +19,115 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
         from image: UIImage,
         name: String
     ) throws -> (mask: CustomCharacterMask, previewImage: UIImage) {
-        guard let cgImage = image.cgImage else {
+        // 1. Always normalize iOS EXIF orientation (.right/.left/.down) to upright (.up) first!
+        let uprightImage = image.normalizedUpImage(maxDimension: 1800)
+        guard let uprightCG = uprightImage.cgImage else {
             throw NSError(domain: "CustomCharacterMaskImporter", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Invalid image data."
             ])
         }
 
-        // Auto-detect character face bounding box if present; otherwise center-crop safely
-        let detectedFaces = visionTracker.detect(in: cgImage, orientation: .up)
-        let cropRectNormalized: CGRect
-        if let firstFace = detectedFaces.first {
-            // Expand bounding box slightly to include character forehead, ears/hair, and chin
-            let expanded = firstFace.boundingBox.insetBy(
-                dx: -firstFace.boundingBox.width * 0.22,
-                dy: -firstFace.boundingBox.height * 0.22
-            )
-            cropRectNormalized = expanded.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-        } else {
-            // Non-human / highly stylized anime or cartoon character: use centered square region
-            cropRectNormalized = CGRect(x: 0.1, y: 0.08, width: 0.8, height: 0.84)
+        // 2. Detect faces on the upright image and pick the largest face if multiple exist
+        let initialFaces = visionTracker.detect(in: uprightCG, orientation: .up)
+        let primaryFace = initialFaces.max { a, b in
+            (a.boundingBox.width * a.boundingBox.height) < (b.boundingBox.width * b.boundingBox.height)
         }
 
-        let preparedImage = renderFeatheredMaskImage(cgImage: cgImage, normalizedCrop: cropRectNormalized, outputSize: 512)
+        let cropNormalized: CGRect
+        if let face = primaryFace {
+            // Generous padding around face so forehead dome & chin contour fit inside [0...1] with room for blur sampling
+            let padX = face.boundingBox.width * 0.42
+            let padTop = face.boundingBox.height * 0.52
+            let padBottom = face.boundingBox.height * 0.35
+            let rawRect = CGRect(
+                x: face.boundingBox.minX - padX,
+                y: face.boundingBox.minY - padTop,
+                width: face.boundingBox.width + padX * 2.0,
+                height: face.boundingBox.height + padTop + padBottom
+            )
+            cropNormalized = rawRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        } else {
+            cropNormalized = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
+        }
+
+        // 3. Render clean upright 1024x1024 texture WITHOUT cutting a black oval into the texture
+        // (Delaunay contour alpha [0..<24] cuts out 100% of background cleanly without dark edge fringes!)
+        let preparedImage = renderUprightFaceCrop(
+            cgImage: uprightCG,
+            normalizedCrop: cropNormalized,
+            outputSize: 1024,
+            keepAlphaForSticker: primaryFace == nil
+        )
+
+        // 4. Extract high-precision 90 canonical UV landmarks directly on the 1024x1024 cropped image
+        var canonicalUVs: [SIMD2<Float>] = []
+        var hasLandmarks = false
+        var mouthOpenRatio: Float = 0.0
+
+        if let croppedCG = preparedImage.cgImage {
+            let cropFaces = visionTracker.detect(in: croppedCG, orientation: .up)
+            let bestCropFace = cropFaces.max { a, b in
+                (a.boundingBox.width * a.boundingBox.height) < (b.boundingBox.width * b.boundingBox.height)
+            }
+            if let bestCropFace,
+               let extracted90 = morpher.extractCanonical90Points(from: bestCropFace, featherInset: 0.16) {
+                canonicalUVs = extracted90
+                hasLandmarks = true
+                mouthOpenRatio = bestCropFace.expressions.jawOpen
+            }
+        }
+
         let fileName = "custom_mask_\(UUID().uuidString).png"
         try storage.saveCustomMaskImage(preparedImage, fileName: fileName)
 
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let mask = CustomCharacterMask(
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Custom Character" : name,
+            name: cleanName.isEmpty ? "Face Morph" : cleanName,
             imageFileName: fileName,
             anchorCenter: SIMD2<Float>(0.5, 0.5),
-            scale: 1.18,
+            scale: 1.0,
             verticalOffset: 0.0,
-            opacity: 0.96,
-            featherRadius: 0.14,
-            enableExpressionWarp: true
+            opacity: 1.0,
+            featherRadius: 0.16,
+            colorMatchStrength: hasLandmarks ? 0.82 : 0.0,
+            enableExpressionWarp: true,
+            hasCanonicalLandmarks: hasLandmarks,
+            sourceCanonicalUVs: canonicalUVs,
+            sourceMouthOpenRatio: mouthOpenRatio
         )
         return (mask, preparedImage)
     }
 
     public func loadMaskCGImage(for mask: CustomCharacterMask) -> CGImage? {
-        storage.loadCustomMaskImage(fileName: mask.imageFileName)?.cgImage
+        storage.loadCustomMaskImage(fileName: mask.imageFileName)?.normalizedUpImage(maxDimension: 1024).cgImage
     }
 
-    private func renderFeatheredMaskImage(
+    private func renderUprightFaceCrop(
         cgImage: CGImage,
         normalizedCrop: CGRect,
-        outputSize: Int
+        outputSize: Int,
+        keepAlphaForSticker: Bool
     ) -> UIImage {
         let pxW = CGFloat(cgImage.width)
         let pxH = CGFloat(cgImage.height)
         let cropRect = CGRect(
-            x: normalizedCrop.origin.x * pxW,
-            y: normalizedCrop.origin.y * pxH,
-            width: max(32, normalizedCrop.size.width * pxW),
-            height: max(32, normalizedCrop.size.height * pxH)
+            x: round(normalizedCrop.origin.x * pxW),
+            y: round(normalizedCrop.origin.y * pxH),
+            width: max(32, round(normalizedCrop.size.width * pxW)),
+            height: max(32, round(normalizedCrop.size.height * pxH))
         )
         let cropped = cgImage.cropping(to: cropRect) ?? cgImage
 
         let size = CGSize(width: outputSize, height: outputSize)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { ctx in
-            let cg = ctx.cgContext
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = !keepAlphaForSticker
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let rect = CGRect(origin: .zero, size: size)
-            cg.clear(rect)
-
-            // Soft elliptical clip for clean face blending
-            let oval = rect.insetBy(dx: size.width * 0.06, dy: size.height * 0.04)
-            cg.addEllipse(in: oval)
-            cg.clip()
-            UIImage(cgImage: cropped).draw(in: rect)
+            if keepAlphaForSticker {
+                ctx.cgContext.clear(rect)
+            }
+            UIImage(cgImage: cropped, scale: 1.0, orientation: .up).draw(in: rect)
         }
     }
 }

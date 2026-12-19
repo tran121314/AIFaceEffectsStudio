@@ -3,6 +3,7 @@ import Metal
 import MetalKit
 import CoreVideo
 import CoreGraphics
+import UIKit
 import simd
 
 private struct PostFXUniformsGPU {
@@ -18,6 +19,7 @@ private struct PostFXUniformsGPU {
     var padding: Float = 0
 }
 
+// Exact 64-byte layout matching Metal AvatarMaskUniforms
 private struct AvatarMaskUniformsGPU {
     var opacity: Float
     var glowStrength: Float
@@ -27,11 +29,13 @@ private struct AvatarMaskUniformsGPU {
     var accentColor: SIMD4<Float>
     var isWireframeStyle: Int32
     var isCustomImage: Int32
-    var padding: SIMD2<Float> = .zero
+    var isLandmarkMorph: Int32
+    var colorMatchStrength: Float
 }
 
 /// Core Metal Rendering Engine using CVMetalTextureCache (zero-copy camera texture binding),
-/// MetalTexturePool, and resilient command buffer error handling.
+/// deterministic RGBA8 texture upload (zero R/B channel-swap bugs), 90-vertex Delaunay Face Morphing
+/// with live Quotient-Image skin/lighting fusion, and offscreen rendering for Photo/Video export.
 public final class MetalRenderingEngine: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
@@ -42,9 +46,9 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private var avatarMaskPipeline: MTLRenderPipelineState?
 
     private let meshBuilder = FaceMeshBuilder()
+    private let faceMorpher = CanonicalFaceMorpher()
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let occlusionHandler = OcclusionHandler()
-    private let textureLoader: MTKTextureLoader
 
     private var maskTextureCache: [String: MTLTexture] = [:]
     private let cacheLock = NSLock()
@@ -58,7 +62,6 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         self.device = device
         self.commandQueue = queue
         self.texturePool = MetalTexturePool(device: device)
-        self.textureLoader = MTKTextureLoader(device: device)
 
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
         buildPipelines()
@@ -76,13 +79,21 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     }
 
     public func registerCustomMaskTexture(id: String, cgImage: CGImage) {
-        guard let texture = try? textureLoader.newTexture(cgImage: cgImage, options: [
-            .SRGB: false,
-            .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
-        ]) else { return }
+        guard let texture = makeExactRGBA8Texture(from: cgImage) else { return }
         cacheLock.lock()
         maskTextureCache["custom_\(id)"] = texture
         cacheLock.unlock()
+    }
+
+    /// Computes Aspect-Fill NDC scaling so camera feed & face mesh align 1:1 without horizontal squishing.
+    public static func computeAspectFillScale(cameraWidth: Int, cameraHeight: Int, viewportSize: CGSize) -> SIMD2<Float> {
+        let camAspect = Float(max(cameraWidth, 1)) / Float(max(cameraHeight, 1))
+        let viewAspect = Float(max(viewportSize.width, 1)) / Float(max(viewportSize.height, 1))
+        if camAspect > viewAspect {
+            return SIMD2<Float>(camAspect / viewAspect, 1.0)
+        } else {
+            return SIMD2<Float>(1.0, viewAspect / max(camAspect, 1e-4))
+        }
     }
 
     /// Renders a live camera CVPixelBuffer + tracked faces + stylization into an MTKView drawable.
@@ -91,22 +102,112 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         faces: [TrackedFace],
         configuration: StudioEffectConfiguration,
         customMaskCGImage: CGImage? = nil,
+        viewportSize: CGSize,
         to drawable: CAMetalDrawable,
         renderPassDescriptor: MTLRenderPassDescriptor,
         completion: (@Sendable (Double, Bool) -> Void)? = nil
     ) {
         let begin = CFAbsoluteTimeGetCurrent()
         guard let sourceTexture = makeZeroCopyTexture(from: pixelBuffer),
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let postFXPipeline,
-              let avatarMaskPipeline else {
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
             completion?(0, false)
             return
         }
 
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        let aspectScale = Self.computeAspectFillScale(
+            cameraWidth: sourceTexture.width,
+            cameraHeight: sourceTexture.height,
+            viewportSize: viewportSize
+        )
+
+        guard encodeRenderPasses(
+            commandBuffer: commandBuffer,
+            renderPassDescriptor: renderPassDescriptor,
+            sourceTexture: sourceTexture,
+            faces: faces,
+            configuration: configuration,
+            customMaskCGImage: customMaskCGImage,
+            aspectScale: aspectScale
+        ) else {
             completion?(0, false)
             return
+        }
+
+        commandBuffer.present(drawable)
+        commandBuffer.addCompletedHandler { cb in
+            let ms = (CFAbsoluteTimeGetCurrent() - begin) * 1000.0
+            completion?(ms, cb.status == .completed)
+        }
+        commandBuffer.commit()
+    }
+
+    /// Renders a static UIImage or video frame offscreen using the exact same Metal 90-vertex Delaunay Face Morph + Relighting shaders.
+    public func renderOffscreen(
+        sourceImage: UIImage,
+        faces: [TrackedFace],
+        configuration: StudioEffectConfiguration,
+        customMaskCGImage: CGImage? = nil
+    ) -> UIImage? {
+        let upright = sourceImage.normalizedUpImage(maxDimension: 1920)
+        guard let srcCG = upright.cgImage,
+              let sourceTexture = makeExactRGBA8Texture(from: srcCG) else {
+            return nil
+        }
+
+        let width = sourceTexture.width
+        let height = sourceTexture.height
+        let targetDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        targetDesc.usage = [.renderTarget, .shaderRead]
+        targetDesc.storageMode = .shared
+
+        guard let outTexture = device.makeTexture(descriptor: targetDesc),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = outTexture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        guard encodeRenderPasses(
+            commandBuffer: commandBuffer,
+            renderPassDescriptor: rpd,
+            sourceTexture: sourceTexture,
+            faces: faces,
+            configuration: configuration,
+            customMaskCGImage: customMaskCGImage,
+            aspectScale: SIMD2<Float>(1.0, 1.0)
+        ) else {
+            return nil
+        }
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else { return nil }
+
+        return makeUIImageFromBGRA8Texture(outTexture)
+    }
+
+    private func encodeRenderPasses(
+        commandBuffer: MTLCommandBuffer,
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        sourceTexture: MTLTexture,
+        faces: [TrackedFace],
+        configuration: StudioEffectConfiguration,
+        customMaskCGImage: CGImage?,
+        aspectScale: SIMD2<Float>
+    ) -> Bool {
+        guard let postFXPipeline,
+              let avatarMaskPipeline,
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            return false
         }
 
         let elapsed = Float(CFAbsoluteTimeGetCurrent() - startTime)
@@ -114,6 +215,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         let faceCenter = primaryFace.map { SIMD2<Float>(Float($0.boundingBox.midX), Float($0.boundingBox.midY)) } ?? SIMD2<Float>(0.5, 0.5)
         let faceHalf = primaryFace.map { SIMD2<Float>(Float($0.boundingBox.width) * 0.5, Float($0.boundingBox.height) * 0.5) } ?? SIMD2<Float>(0.2, 0.25)
 
+        var quadScale = aspectScale
         var postUniforms = PostFXUniformsGPU(
             stylizationMode: mapStylizationIndex(configuration.stylization),
             effectIntensity: configuration.effectIntensity,
@@ -126,43 +228,64 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             timeSeconds: elapsed
         )
 
-        // Pass 1: Fullscreen camera feed + Metal post-processing / stylization
+        // Pass 1: Aspect-Fill Camera Feed + Metal Stylization
         encoder.setRenderPipelineState(postFXPipeline)
+        encoder.setVertexBytes(&quadScale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
         encoder.setFragmentTexture(sourceTexture, index: 0)
         encoder.setFragmentBytes(&postUniforms, length: MemoryLayout<PostFXUniformsGPU>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Pass 2: 3D Avatar / Fictional Mask / Custom Character Mask Overlay for each tracked face
+        // Pass 2: 90-Vertex Delaunay Face Morph OR 3D Procedural Avatar Mask
         if configuration.avatarEffect != .none,
            let maskTex = resolveMaskTexture(configuration: configuration, customCGImage: customMaskCGImage) {
             encoder.setRenderPipelineState(avatarMaskPipeline)
             encoder.setFragmentTexture(maskTex, index: 0)
+            encoder.setFragmentTexture(sourceTexture, index: 1)
 
             let descriptor = AvatarEffectCatalog.descriptor(for: configuration.avatarEffect)
             let isCustom = configuration.avatarEffect == .customCharacterMask
-            let scale = isCustom ? (configuration.activeCustomMask?.scale ?? 1.18) : 1.12
-            let vOffset = isCustom ? (configuration.activeCustomMask?.verticalOffset ?? 0.0) : 0.0
-            let warp = isCustom ? (configuration.activeCustomMask?.enableExpressionWarp ?? true) : true
 
             for face in faces {
                 let occlusion = occlusionHandler.evaluate(for: face, hasDepthBuffer: false)
-                let mesh = meshBuilder.buildMesh(
-                    for: face,
-                    scale: scale,
-                    verticalOffset: vOffset,
-                    enableExpressionWarp: warp
-                )
+
+                let mesh: (vertices: [AvatarVertex], indices: [UInt16])
+                let usedLandmarkMorph: Bool
+
+                if isCustom,
+                   let customMask = configuration.activeCustomMask,
+                   let morphed = faceMorpher.buildMorphedMesh(liveFace: face, mask: customMask, aspectScale: aspectScale) {
+                    mesh = morphed
+                    usedLandmarkMorph = true
+                } else {
+                    let scale = isCustom ? (configuration.activeCustomMask?.scale ?? 1.12) : 1.12
+                    let vOffset = isCustom ? (configuration.activeCustomMask?.verticalOffset ?? 0.0) : 0.0
+                    let warp = isCustom ? (configuration.activeCustomMask?.enableExpressionWarp ?? true) : true
+                    mesh = meshBuilder.buildMesh(
+                        for: face,
+                        scale: scale,
+                        verticalOffset: vOffset,
+                        enableExpressionWarp: warp,
+                        aspectScale: aspectScale
+                    )
+                    usedLandmarkMorph = false
+                }
+
                 guard !mesh.vertices.isEmpty, !mesh.indices.isEmpty else { continue }
 
+                let baseOpacity = isCustom ? (configuration.activeCustomMask?.opacity ?? 1.0) : configuration.effectIntensity
+                let effectiveOpacity = usedLandmarkMorph ? baseOpacity : (baseOpacity * occlusion.recommendedMaskOpacityMultiplier)
+
                 var maskUniforms = AvatarMaskUniformsGPU(
-                    opacity: (isCustom ? (configuration.activeCustomMask?.opacity ?? 0.96) : configuration.effectIntensity) * occlusion.recommendedMaskOpacityMultiplier,
+                    opacity: effectiveOpacity,
                     glowStrength: configuration.glowIntensity,
-                    featherRadius: isCustom ? (configuration.activeCustomMask?.featherRadius ?? 0.14) : 0.16,
+                    featherRadius: isCustom ? (configuration.activeCustomMask?.featherRadius ?? 0.16) : 0.16,
                     timeSeconds: elapsed,
                     primaryColor: descriptor?.primaryColor ?? SIMD4<Float>(1, 1, 1, 1),
                     accentColor: descriptor?.accentColor ?? SIMD4<Float>(0, 1, 1, 1),
                     isWireframeStyle: (descriptor?.wireframeOverlay ?? false) ? 1 : 0,
-                    isCustomImage: isCustom ? 1 : 0
+                    isCustomImage: isCustom ? 1 : 0,
+                    isLandmarkMorph: usedLandmarkMorph ? 1 : 0,
+                    colorMatchStrength: isCustom ? (configuration.activeCustomMask?.colorMatchStrength ?? 0.82) : 0.0
                 )
 
                 encoder.setVertexBytes(mesh.vertices, length: MemoryLayout<AvatarVertex>.stride * mesh.vertices.count, index: 0)
@@ -185,14 +308,97 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         }
 
         encoder.endEncoding()
-        commandBuffer.present(drawable)
+        return true
+    }
 
-        commandBuffer.addCompletedHandler { cb in
-            let ms = (CFAbsoluteTimeGetCurrent() - begin) * 1000.0
-            let success = (cb.status == .completed)
-            completion?(ms, success)
+    /// Deterministic RGBA8888 texture upload bypassing MTKTextureLoader so R and B channels NEVER swap on iOS.
+    private func makeExactRGBA8Texture(from cgImage: CGImage) -> MTLTexture? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        let bytesPerRow = width * 4
+        var rawBytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let drew = rawBytes.withUnsafeMutableBytes { ptr -> Bool in
+            guard let baseAddress = ptr.baseAddress,
+                  let ctx = CGContext(
+                    data: baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
-        commandBuffer.commit()
+        guard drew else { return nil }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+
+        rawBytes.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: bytesPerRow
+                )
+            }
+        }
+        return texture
+    }
+
+    private func makeUIImageFromBGRA8Texture(_ texture: MTLTexture) -> UIImage? {
+        let width = texture.width
+        let height = texture.height
+        let bytesPerRow = width * 4
+        var bgraBytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        bgraBytes.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                texture.getBytes(
+                    base,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0
+                )
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        // Metal .bgra8Unorm in memory [B, G, R, A] == premultipliedFirst | byteOrder32Little
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let provider = CGDataProvider(data: Data(bgraBytes) as CFData),
+              let cgImg = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImg, scale: 1.0, orientation: .up)
     }
 
     private func makeZeroCopyTexture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
@@ -245,10 +451,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         cacheLock.unlock()
 
         guard let cgImage = maskGenerator.textureImage(for: configuration.avatarEffect),
-              let texture = try? textureLoader.newTexture(cgImage: cgImage, options: [
-                .SRGB: false,
-                .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
-              ]) else {
+              let texture = makeExactRGBA8Texture(from: cgImage) else {
             return nil
         }
 

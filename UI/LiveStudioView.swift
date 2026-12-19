@@ -60,7 +60,7 @@ public struct LiveStudioView: View {
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
                    let uiImage = UIImage(data: data) {
-                    appState.importAndActivateCustomCharacter(image: uiImage, name: "Character \(appState.customCharacterMasks.count + 1)")
+                    appState.importAndActivateCustomCharacter(image: uiImage, name: "Face \(appState.customCharacterMasks.count + 1)")
                 }
             }
         }
@@ -108,7 +108,7 @@ public struct LiveStudioView: View {
 
     private var bottomControlsPanel: some View {
         VStack(spacing: 10) {
-            // Avatar Presets Strip + Quick Custom Character Add
+            // Avatar Presets Strip + Quick Custom Face Morph Add & Quick Switch
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $quickCharacterPickerItem, matching: .images) {
@@ -116,13 +116,42 @@ public struct LiveStudioView: View {
                             Image(systemName: "plus.circle.fill")
                                 .font(.title3)
                                 .foregroundColor(.cyan)
-                            Text("Add Char")
+                            Text("Swap Face")
                                 .font(.caption2.bold())
                                 .foregroundColor(.white)
                         }
                         .frame(width: 68, height: 58)
                         .background(Color.cyan.opacity(0.20), in: RoundedRectangle(cornerRadius: 12))
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cyan, lineWidth: 1))
+                    }
+
+                    ForEach(appState.customCharacterMasks) { mask in
+                        let isSelected = appState.effectConfig.avatarEffect == .customCharacterMask && appState.effectConfig.activeCustomMask?.id == mask.id
+                        Button {
+                            appState.selectCustomCharacter(mask)
+                        } label: {
+                            VStack(spacing: 3) {
+                                if let img = appState.storageManager.loadCustomMaskImage(fileName: mask.imageFileName) {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 32, height: 32)
+                                        .clipShape(Circle())
+                                } else {
+                                    Image(systemName: "person.crop.circle.fill")
+                                        .font(.title3)
+                                }
+                                Text(mask.name)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(isSelected ? .black : .white)
+                            .frame(width: 68, height: 58)
+                            .background(
+                                isSelected ? Color.cyan : Color.white.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 12)
+                            )
+                        }
                     }
 
                     ForEach(AvatarEffectKind.allCases.filter { $0 != .customCharacterMask }) { kind in

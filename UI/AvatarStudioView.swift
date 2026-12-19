@@ -16,11 +16,10 @@ public struct AvatarStudioView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Custom Fictional Character Auto-Face-Mapper Card
                     customCharacterImporterCard
 
                     if !appState.customCharacterMasks.isEmpty {
-                        Text("Your Custom Character Masks")
+                        Text("Your Imported Face Morphs")
                             .font(.headline)
                             .foregroundColor(.white)
 
@@ -42,6 +41,9 @@ public struct AvatarStudioView: View {
                                                 .font(.caption.bold())
                                                 .foregroundColor(.white)
                                                 .lineLimit(1)
+                                            Text(mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker")
+                                                .font(.caption2)
+                                                .foregroundColor(mask.hasCanonicalLandmarks ? .green : .orange)
                                         }
                                         .padding(10)
                                         .background(
@@ -120,7 +122,7 @@ public struct AvatarStudioView: View {
                 Task {
                     if let data = try? await item.loadTransferable(type: Data.self),
                        let uiImage = UIImage(data: data) {
-                        let title = customCharacterName.isEmpty ? "Character \(appState.customCharacterMasks.count + 1)" : customCharacterName
+                        let title = customCharacterName.isEmpty ? "Face \(appState.customCharacterMasks.count + 1)" : customCharacterName
                         appState.importAndActivateCustomCharacter(image: uiImage, name: title)
                         customCharacterName = ""
                     }
@@ -131,19 +133,19 @@ public struct AvatarStudioView: View {
 
     private var customCharacterImporterCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Auto-Map Fictional Character Image", systemImage: "person.crop.artframe")
+            Label("90-Point Delaunay Face Morph & Relighting", systemImage: "person.crop.artframe")
                 .font(.headline)
                 .foregroundColor(.cyan)
-            Text("Import any cartoon, anime, or fictional character graphic. Vision automatically aligns, feathers, and warps it onto your face in real time.")
+            Text("Import any face or character photo. Vision extracts 90 anatomical landmarks (eyes, eyebrows, nose, lips, jawline, forehead), removes the background, warps 154 triangles to your live expressions, and fuses skin tone & room lighting.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
             HStack {
-                TextField("Character name (optional)", text: $customCharacterName)
+                TextField("Name (optional)", text: $customCharacterName)
                     .textFieldStyle(.roundedBorder)
 
                 PhotosPicker(selection: $selectedCharacterItem, matching: .images) {
-                    Label("Import", systemImage: "plus.circle.fill")
+                    Label("Import Face", systemImage: "plus.circle.fill")
                         .font(.subheadline.bold())
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -158,15 +160,35 @@ public struct AvatarStudioView: View {
     }
 
     private var customMaskTuningControls: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             HStack {
-                Text("Mask Scale").font(.caption)
+                Text("Skin & Light Match").font(.caption)
                 Slider(
                     value: Binding(
-                        get: { appState.effectConfig.activeCustomMask?.scale ?? 1.18 },
+                        get: { appState.effectConfig.activeCustomMask?.colorMatchStrength ?? 0.82 },
+                        set: { appState.effectConfig.activeCustomMask?.colorMatchStrength = $0 }
+                    ),
+                    in: 0.0...1.0
+                )
+            }
+            HStack {
+                Text("Contour Feather").font(.caption)
+                Slider(
+                    value: Binding(
+                        get: { appState.effectConfig.activeCustomMask?.featherRadius ?? 0.16 },
+                        set: { appState.effectConfig.activeCustomMask?.featherRadius = $0 }
+                    ),
+                    in: 0.06...0.28
+                )
+            }
+            HStack {
+                Text("Face Scale").font(.caption)
+                Slider(
+                    value: Binding(
+                        get: { appState.effectConfig.activeCustomMask?.scale ?? 1.0 },
                         set: { appState.effectConfig.activeCustomMask?.scale = $0 }
                     ),
-                    in: 0.8...1.6
+                    in: 0.85...1.30
                 )
             }
             HStack {
@@ -176,17 +198,9 @@ public struct AvatarStudioView: View {
                         get: { appState.effectConfig.activeCustomMask?.verticalOffset ?? 0.0 },
                         set: { appState.effectConfig.activeCustomMask?.verticalOffset = $0 }
                     ),
-                    in: -0.25...0.25
+                    in: -0.20...0.20
                 )
             }
-            Toggle(
-                "Expression Mesh Warping (Jaw/Smile/Blink)",
-                isOn: Binding(
-                    get: { appState.effectConfig.activeCustomMask?.enableExpressionWarp ?? true },
-                    set: { appState.effectConfig.activeCustomMask?.enableExpressionWarp = $0 }
-                )
-            )
-            .font(.caption)
         }
         .padding()
         .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
