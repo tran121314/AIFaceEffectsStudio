@@ -1,0 +1,85 @@
+name: Fast iOS Build (AI Face Effects Studio)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_unit_tests:
+        description: "Run XCTest on iOS Simulator (slower)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  fast-ios-build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify project, models & licenses (1s)
+        run: |
+          python3 scripts/verify_project.py
+          python3 scripts/check_models.py
+          python3 scripts/check_licenses.py
+
+      - name: Cache & Install XcodeGen
+        uses: actions/cache@v4
+        id: xcodegen-cache
+        with:
+          path: /opt/homebrew/Cellar/xcodegen
+          key: ${{ runner.os }}-xcodegen
+
+      - name: Install XcodeGen if not cached
+        if: steps.xcodegen-cache.outputs.cache-hit != 'true'
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Fast Release Build (arm64 iOS)
+        run: |
+          xcodebuild \
+            -project AIFaceEffectsStudio.xcodeproj \
+            -scheme AIFaceEffectsStudio \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Unsigned Payload for Sideload Signing (AltStore / Sideloadly / TrollStore)
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AIFaceEffectsStudio.app"
+          test -d "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qry AIFaceEffectsStudio-Unsigned-Sideload.ipa Payload
+          ls -lh AIFaceEffectsStudio-Unsigned-Sideload.ipa
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIFaceEffectsStudio-Unsigned-IPA
+          path: build/AIFaceEffectsStudio-Unsigned-Sideload.ipa
+          retention-days: 14
+
+      - name: Optional Unit Tests (when enabled)
+        if: ${{ github.event.inputs.run_unit_tests == 'true' }}
+        run: |
+          xcodebuild \
+            -project AIFaceEffectsStudio.xcodeproj \
+            -scheme AIFaceEffectsStudio \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,name=iPhone 16,OS=latest" \
+            CODE_SIGNING_ALLOWED=NO \
+            only-testing:AIFaceEffectsStudioTests \
+            test

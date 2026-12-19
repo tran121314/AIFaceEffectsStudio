@@ -1,0 +1,38 @@
+[
+  {
+    "id": "apple-vision-landmarks-v3",
+    "name": "Apple Vision Face Landmarks Rev3",
+    "developer": "Apple Inc. (System Framework)",
+    "license": "Apple iOS SDK License",
+    "licenseApproved": true,
+    "version": "3.0",
+    "inputShape": "Dynamic CVPixelBuffer (BGRA/420f)",
+    "outputShape": "76 Normalized 2D Facial Landmarks + Head Pose",
+    "inputNormalization": "System Managed",
+    "precision": "Float16 / ANE Managed",
+    "supportedHardware": "All iOS 16+ arm64 iPhones",
+    "memoryRequirementMB": 38,
+    "sha256": "system-framework-signed",
+    "fileName": "Vision.framework",
+    "testSummary": "Verified via VisionFaceTracker pipeline",
+    "isBuiltInProcedural": true
+  },
+  {
+    "id": "metal-npr-stylizer-v1",
+    "name": "Metal GPU NPR Stylization Shaders",
+    "developer": "AI Face Effects Studio",
+    "license": "MIT License",
+    "licenseApproved": true,
+    "version": "1.0.0",
+    "inputShape": "Dynamic BGRA8Unorm MTLTexture",
+    "outputShape": "Same-Resolution Stylized BGRA8Unorm MTLTexture",
+    "inputNormalization": "[0.0, 1.0] Linear/sRGB",
+    "precision": "Float32/Float16 GPU",
+    "supportedHardware": "All Metal-capable iOS Devices",
+    "memoryRequirementMB": 12,
+    "sha256": "compiled-metallib-bundle",
+    "fileName": "FaceEffectsShaders.metal",
+    "testSummary": "Zero-copy CVMetalTextureCache pipeline",
+    "isBuiltInProcedural": true
+  }
+]

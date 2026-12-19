@@ -1,0 +1,102 @@
+name: AIFaceEffectsStudio
+options:
+  bundleIdPrefix: com.aifaceeffects
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.4"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CODE_SIGN_STYLE: Automatic
+    PRODUCT_NAME: AIFaceEffectsStudio
+
+targets:
+  AIFaceEffectsStudio:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+        excludes:
+          - Resources/Info.plist
+          - Resources/AIFaceEffectsStudio.entitlements
+      - path: UI
+      - path: Camera
+      - path: Vision
+      - path: FaceTracking
+      - path: HeadPose
+      - path: ExpressionTracking
+      - path: Avatar
+      - path: ARObjects
+      - path: Rendering
+      - path: Metal
+      - path: Effects
+      - path: Stylization
+      - path: Video
+      - path: Photo
+      - path: Audio
+      - path: ModelManager
+      - path: Storage
+      - path: Privacy
+      - path: Performance
+    resources:
+      - path: App/Resources/Assets.xcassets
+      - path: App/Resources/Models/model_manifest.json
+    settings:
+      base:
+        INFOPLIST_FILE: App/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Resources/AIFaceEffectsStudio.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: com.aifaceeffects.studio
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+          GCC_OPTIMIZATION_LEVEL: "0"
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+
+  AIFaceEffectsStudioTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/UnitTests
+    dependencies:
+      - target: AIFaceEffectsStudio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aifaceeffects.studio.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AIFaceEffectsStudio.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AIFaceEffectsStudio"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+  AIFaceEffectsStudioUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/UITests
+    dependencies:
+      - target: AIFaceEffectsStudio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aifaceeffects.studio.uitests
+        TEST_TARGET_NAME: AIFaceEffectsStudio
+
+schemes:
+  AIFaceEffectsStudio:
+    build:
+      targets:
+        AIFaceEffectsStudio: all
+        AIFaceEffectsStudioTests: [test]
+        AIFaceEffectsStudioUITests: [test]
+    test:
+      targets:
+        - AIFaceEffectsStudioTests
+        - AIFaceEffectsStudioUITests
