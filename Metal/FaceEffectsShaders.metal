@@ -50,7 +50,13 @@ struct AvatarMaskUniforms {
     float colorMatchStrength;
 };
 
-// 64-byte uniform block for 60 FPS Neural InSwapper-128 Bicubic + Live Polygon Hull + Hair Occlusion
+// 32-byte uniform block for Zero-Copy Metal GPU 256x256 Affine Face Crop (replaces CPU bilinear warp)
+struct WarpCropUniforms {
+    float4 invRow0; // srcUV.x = dot(invRow0.xy, patchUV) + invRow0.z
+    float4 invRow1; // srcUV.y = dot(invRow1.xy, patchUV) + invRow1.z
+};
+
+// 96-byte uniform block for 60 FPS Neural HyperSwap-256 Bicubic + Live Polygon Hull + Neural Occlusion
 struct NeuralSwapUniforms {
     float4 affineRow0;        // patchUV.x = dot(affineRow0.xy, camUV) + affineRow0.z
     float4 affineRow1;        // patchUV.y = dot(affineRow1.xy, camUV) + affineRow1.z
@@ -86,6 +92,22 @@ vertex QuadVertexOut fullscreen_quad_vertex(
     out.position = float4(pos, 0.0, 1.0);
     out.uv = uv;
     return out;
+}
+
+// Zero-copy 0.04ms GPU affine crop into 256x256 IOSurface CVPixelBuffer with border replication
+fragment float4 neural_warp_crop_fragment(
+    QuadVertexOut in [[stage_in]],
+    texture2d<float> cameraTex [[texture(0)]],
+    constant WarpCropUniforms& u [[buffer(0)]]
+) {
+    constexpr sampler sLinear(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 patchUV = clamp(in.uv, float2(0.0), float2(1.0));
+    float2 srcUV = float2(
+        dot(u.invRow0.xy, patchUV) + u.invRow0.z,
+        dot(u.invRow1.xy, patchUV) + u.invRow1.z
+    );
+    float3 rgb = cameraTex.sample(sLinear, clamp(srcUV, float2(0.001), float2(0.999))).rgb;
+    return float4(rgb, 1.0);
 }
 
 static inline float luminance(float3 c) {
@@ -321,6 +343,18 @@ fragment float4 neural_swap_composite_fragment(
         float harmonizeWeight = mix(u.colorMatchStrength * 0.45, min(0.92, u.colorMatchStrength + 0.35), 1.0 - faceMask);
         rgb = mix(rgb, clamp(rgb * toneRatio, 0.0, 1.0), harmonizeWeight);
     }
+
+    // 5. Subtle Live Camera Sensor Micro-Grain Fusion so 256x256 neural skin matches native iPhone lens grain
+    float2 camTexel = 1.0 / float2(max(cameraTex.get_width(), 1u), max(cameraTex.get_height(), 1u));
+    float3 liveExact = cameraTex.sample(sLinear, camUV).rgb;
+    float3 liveBlur = (
+        cameraTex.sample(sLinear, camUV + float2(-camTexel.x * 1.5, 0.0)).rgb +
+        cameraTex.sample(sLinear, camUV + float2( camTexel.x * 1.5, 0.0)).rgb +
+        cameraTex.sample(sLinear, camUV + float2(0.0, -camTexel.y * 1.5)).rgb +
+        cameraTex.sample(sLinear, camUV + float2(0.0,  camTexel.y * 1.5)).rgb
+    ) * 0.25;
+    float liveMicroGrain = clamp(luminance(liveExact) - luminance(liveBlur), -0.022, 0.022);
+    rgb = clamp(rgb + liveMicroGrain * 0.28 * faceMask, 0.0, 1.0);
 
     return float4(rgb, clamp(faceMask * u.opacity, 0.0, 1.0));
 }

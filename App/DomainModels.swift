@@ -301,6 +301,8 @@ public enum RenderQualityTier: String, Codable, CaseIterable, Identifiable, Send
 }
 
 public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
+    public static let currentLatentVersion: Int = 2
+
     public let id: UUID
     public var name: String
     public var imageFileName: String
@@ -315,10 +317,11 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
     public var sourceCanonicalUVs: [SIMD2<Float>]
     public var sourceMouthOpenRatio: Float
     public var sourceLatent512: [Float]
+    public var latentVersion: Int
     public var createdAt: Date
 
     public var hasNeuralEmbedding: Bool {
-        sourceLatent512.count == 512
+        sourceLatent512.count == 512 && latentVersion == Self.currentLatentVersion
     }
 
     public init(
@@ -330,12 +333,13 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         verticalOffset: Float = 0.0,
         opacity: Float = 1.0,
         featherRadius: Float = 0.16,
-        colorMatchStrength: Float = 0.45,
+        colorMatchStrength: Float = 0.55,
         enableExpressionWarp: Bool = true,
         hasCanonicalLandmarks: Bool = false,
         sourceCanonicalUVs: [SIMD2<Float>] = [],
         sourceMouthOpenRatio: Float = 0.0,
         sourceLatent512: [Float] = [],
+        latentVersion: Int = CustomCharacterMask.currentLatentVersion,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -352,6 +356,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         self.sourceCanonicalUVs = sourceCanonicalUVs
         self.sourceMouthOpenRatio = sourceMouthOpenRatio
         self.sourceLatent512 = sourceLatent512
+        self.latentVersion = latentVersion
         self.createdAt = createdAt
     }
 
@@ -359,7 +364,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         case id, name, imageFileName, anchorCenter, scale, verticalOffset
         case opacity, featherRadius, colorMatchStrength, enableExpressionWarp
         case hasCanonicalLandmarks, sourceCanonicalUVs, sourceMouthOpenRatio
-        case sourceLatent512, createdAt
+        case sourceLatent512, latentVersion, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -372,12 +377,13 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         verticalOffset = (try? c.decode(Float.self, forKey: .verticalOffset)) ?? 0.0
         opacity = (try? c.decode(Float.self, forKey: .opacity)) ?? 1.0
         featherRadius = (try? c.decode(Float.self, forKey: .featherRadius)) ?? 0.16
-        colorMatchStrength = (try? c.decode(Float.self, forKey: .colorMatchStrength)) ?? 0.45
+        colorMatchStrength = (try? c.decode(Float.self, forKey: .colorMatchStrength)) ?? 0.55
         enableExpressionWarp = (try? c.decode(Bool.self, forKey: .enableExpressionWarp)) ?? true
         hasCanonicalLandmarks = (try? c.decode(Bool.self, forKey: .hasCanonicalLandmarks)) ?? false
         sourceCanonicalUVs = (try? c.decode([SIMD2<Float>].self, forKey: .sourceCanonicalUVs)) ?? []
         sourceMouthOpenRatio = (try? c.decode(Float.self, forKey: .sourceMouthOpenRatio)) ?? 0.0
         sourceLatent512 = (try? c.decode([Float].self, forKey: .sourceLatent512)) ?? []
+        latentVersion = (try? c.decode(Int.self, forKey: .latentVersion)) ?? 1
         createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
     }
 }

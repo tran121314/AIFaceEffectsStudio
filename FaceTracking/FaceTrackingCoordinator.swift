@@ -35,6 +35,7 @@ public final class FaceTrackingCoordinator: @unchecked Sendable {
 
     public func resetStabilizer() {
         trackingQueue.async { [weak self] in
+            self?.visionTracker.resetTemporalState()
             self?.stabilizer.reset()
         }
     }

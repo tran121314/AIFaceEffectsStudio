@@ -27,12 +27,12 @@ jobs:
           python3 scripts/check_models.py
           python3 scripts/check_licenses.py
 
-      - name: Cache Compiled CoreML Neural Models (ArcFaceEmbedder + HyperSwap256)
+      - name: Cache Compiled CoreML Neural Models (ArcFaceEmbedder + HyperConditioner + HyperSwap256)
         id: coreml-cache
         uses: actions/cache@v6
         with:
           path: build/CompiledModels
-          key: coreml-hyperswap256-v1-${{ hashFiles('scripts/build_coreml_models.py') }}
+          key: coreml-hyperswap256-v2-${{ hashFiles('scripts/build_coreml_models.py') }}
 
       - name: Set up Python 3.11 for CoreML Conversion (only on cache miss)
         if: steps.coreml-cache.outputs.cache-hit != 'true'
@@ -73,8 +73,10 @@ jobs:
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AIFaceEffectsStudio.app"
           test -d "$APP_PATH"
           test -d "build/CompiledModels/ArcFaceEmbedder.mlmodelc"
+          test -d "build/CompiledModels/HyperConditioner.mlmodelc"
           test -d "build/CompiledModels/HyperSwap256.mlmodelc"
           cp -R "build/CompiledModels/ArcFaceEmbedder.mlmodelc" "$APP_PATH/"
+          cp -R "build/CompiledModels/HyperConditioner.mlmodelc" "$APP_PATH/"
           cp -R "build/CompiledModels/HyperSwap256.mlmodelc" "$APP_PATH/"
           rm -rf build/Payload
           mkdir -p build/Payload

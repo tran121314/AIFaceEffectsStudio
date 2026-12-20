@@ -187,13 +187,14 @@ public final class CameraManager: NSObject, @unchecked Sendable {
             throw CameraManagerError.deviceUnavailable(currentPosition)
         }
 
-        try configureFrameRate(device: device, fps: targetFPS)
-
         guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
             throw CameraManagerError.inputConfigurationFailed
         }
         session.addInput(input)
         currentInput = input
+
+        // Configure 60 FPS activeFormat AFTER session.addInput so AVCaptureSession preset does not reset it to 30 FPS
+        try configureFrameRate(device: device, fps: targetFPS)
 
         if !session.outputs.contains(videoOutput) {
             // Prefer 32BGRA for direct Metal/CoreImage zero-copy CVMetalTextureCache compatibility;
@@ -239,9 +240,15 @@ public final class CameraManager: NSObject, @unchecked Sendable {
             let targetWidth: Int32 = (qualityTier == .ultra) ? 1920 : 1280
             if let fastFormat = device.formats.first(where: { fmt in
                 let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                let isFullOrVideoRange = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                                          subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
                 let has60 = fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= desiredFPS }
-                return has60 && dims.width == targetWidth
+                return has60 && dims.width == targetWidth && isFullOrVideoRange
             }) {
+                if session.canSetSessionPreset(.inputPriority) {
+                    session.sessionPreset = .inputPriority
+                }
                 device.activeFormat = fastFormat
             }
         }

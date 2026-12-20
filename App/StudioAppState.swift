@@ -51,6 +51,15 @@ public final class StudioAppState: ObservableObject {
     public init() {
         let sharedMetal = MetalRenderingEngine()
         self.metalEngine = sharedMetal
+        if let sharedMetal {
+            self.neuralSwapEngine.gpuWarpCropper = { srcBuf, mat256, dstBuf in
+                sharedMetal.warpCropToPixelBufferGPU(
+                    sourceBuffer: srcBuf,
+                    forwardMatrix256: mat256,
+                    outputBuffer: dstBuf
+                )
+            }
+        }
         let importer = CustomCharacterMaskImporter(storage: .shared, neuralEngine: neuralSwapEngine)
         self.customMaskImporter = importer
         let sharedPhoto = PhotoEffectsPipeline(
@@ -104,17 +113,38 @@ public final class StudioAppState: ObservableObject {
             self?.renderBridge.clearNeuralPatch()
         }
 
-        // Direct non-blocking 60 FPS camera handoff:
-        // 1. Immediately publish camera buffer to RealtimeRenderBridge and release camera slot!
-        // 2. Asynchronously trigger drop-if-busy Vision 5-point tracking + ANE InSwapper-128 inference!
-        cameraCoordinator.cameraManager.delegate = nil
-        cameraCoordinator.onFrameReady = nil
+        // Zero-MainActor 60 FPS camera handoff directly on `sampleBufferQueue`:
+        let bridge = renderBridge
+        let camManager = cameraCoordinator.cameraManager
+        let tracker = trackingCoordinator
+        let neural = neuralSwapEngine
 
-        // Hook CameraSessionCoordinator smoothly while releasing frame slots immediately
         cameraCoordinator.cameraManager.delegate = cameraCoordinator
-        cameraCoordinator.onFrameReady = { [weak self] packet in
-            guard let self else { return }
-            self.handleIncomingCameraPacket(packet)
+        cameraCoordinator.setRealtimeFrameHandler { [weak self] packet in
+            bridge.updateCameraBuffer(packet.pixelBuffer)
+            camManager.markFrameFinished()
+
+            tracker.processIfIdle(packet: packet) { faces, trackMs in
+                bridge.updateTrackedFaces(faces)
+
+                let currentConfig = bridge.currentConfiguration()
+                if currentConfig.avatarEffect == .customCharacterMask,
+                   let activeMask = currentConfig.activeCustomMask,
+                   activeMask.hasNeuralEmbedding,
+                   let primaryFace = faces.first {
+                    neural.submitRealtimeSwapIfIdle(
+                        pixelBuffer: packet.pixelBuffer,
+                        liveFace: primaryFace,
+                        mask: activeMask
+                    ) { patch in
+                        bridge.updateNeuralPatch(patch)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.telemetry.aiProcessingMs = trackMs
+                    }
+                }
+            }
         }
 
         performanceMonitor.onThermalStateChanged = { [weak self] state, decision in
@@ -132,40 +162,6 @@ public final class StudioAppState: ObservableObject {
             Task { @MainActor in
                 self?.metalEngine?.handleMemoryWarning()
                 self?.storageManager.cleanupTemporaryExports()
-            }
-        }
-    }
-
-    private func handleIncomingCameraPacket(_ packet: VideoFramePacket) {
-        // 1. Immediately push raw camera frame to 60 FPS Metal RenderBridge & free camera inflight slot!
-        renderBridge.updateCameraBuffer(packet.pixelBuffer)
-        cameraCoordinator.releaseFrameSlot()
-
-        let bridge = renderBridge
-        let activeConfig = bridge.currentConfiguration()
-        let neural = neuralSwapEngine
-
-        // 2. Non-blocking 5-point landmark tracking (drops immediately if busy -> zero queue lag)
-        trackingCoordinator.processIfIdle(packet: packet) { [weak self] faces, trackMs in
-            bridge.updateTrackedFaces(faces)
-
-            let currentConfig = bridge.currentConfiguration()
-            // 3. Non-blocking HyperSwap-256 face synthesis (drops if busy)
-            if currentConfig.avatarEffect == .customCharacterMask,
-               let activeMask = currentConfig.activeCustomMask,
-               activeMask.hasNeuralEmbedding,
-               let primaryFace = faces.first {
-                neural.submitRealtimeSwapIfIdle(
-                    pixelBuffer: packet.pixelBuffer,
-                    liveFace: primaryFace,
-                    mask: activeMask
-                ) { patch in
-                    bridge.updateNeuralPatch(patch)
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.telemetry.aiProcessingMs = trackMs
-                }
             }
         }
     }
@@ -244,6 +240,8 @@ public final class StudioAppState: ObservableObject {
                     guard let self else { return }
                     var updated = prepared.mask
                     updated.sourceLatent512 = latent
+                    updated.latentVersion = CustomCharacterMask.currentLatentVersion
+                    neural.prewarmConditioner(for: updated)
                     if let idx = self.customCharacterMasks.firstIndex(where: { $0.id == prepared.mask.id }) {
                         self.customCharacterMasks[idx] = updated
                         try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
@@ -272,6 +270,7 @@ public final class StudioAppState: ObservableObject {
             metalEngine?.registerCustomMaskTexture(id: mask.id.uuidString, cgImage: cg)
         }
         if mask.hasNeuralEmbedding {
+            neuralSwapEngine.prewarmConditioner(for: mask)
             statusBanner = neuralSwapEngine.isReady
                 ? "HyperSwap-256 HD AI: '\(mask.name)'"
                 : "Selected '\(mask.name)' • \(neuralSwapEngine.loadStatusMessage)"

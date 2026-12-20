@@ -17,7 +17,16 @@ public final class CameraSessionCoordinator: ObservableObject {
     public var onFrameReady: ((VideoFramePacket) -> Void)?
     public var onCameraSwitched: ((CameraPosition) -> Void)?
 
+    private let realtimeCallbackLock = NSLock()
+    private var realtimeFrameHandlerStorage: (@Sendable (VideoFramePacket) -> Void)?
     private var orientationObserver: NSObjectProtocol?
+
+    /// Zero-MainActor real-time frame callback invoked directly on `sampleBufferQueue` for 60 FPS lock-free pipeline handoff.
+    nonisolated public func setRealtimeFrameHandler(_ handler: (@Sendable (VideoFramePacket) -> Void)?) {
+        realtimeCallbackLock.lock()
+        realtimeFrameHandlerStorage = handler
+        realtimeCallbackLock.unlock()
+    }
 
     public init(cameraManager: CameraManager = CameraManager()) {
         self.cameraManager = cameraManager
@@ -109,6 +118,15 @@ public final class CameraSessionCoordinator: ObservableObject {
 
 extension CameraSessionCoordinator: CameraManagerDelegate {
     nonisolated public func cameraManager(_ manager: CameraManager, didOutput packet: VideoFramePacket) {
+        realtimeCallbackLock.lock()
+        let directHandler = realtimeFrameHandlerStorage
+        realtimeCallbackLock.unlock()
+
+        if let directHandler {
+            directHandler(packet)
+            return
+        }
+
         Task { @MainActor [weak self] in
             self?.onFrameReady?(packet)
         }

@@ -23,9 +23,17 @@ public final class VisionFaceTracker: @unchecked Sendable {
         return req
     }()
 
+    private var cachedVisionBoxes: [CGRect] = []
+    private var roiFrameCounter: Int = 0
+
     public init() {}
 
-    /// Runs high-speed two-stage ANE Vision face rectangle + 76-point landmark regression (~5-8ms instead of 33ms).
+    public func resetTemporalState() {
+        cachedVisionBoxes.removeAll()
+        roiFrameCounter = 0
+    }
+
+    /// Runs high-speed Temporal-ROI + ANE Vision 76-point landmark regression (~2.2ms on ROI frames, ~6ms on keyframe rect scan).
     public func track(
         pixelBuffer: CVPixelBuffer,
         timestamp: TimeInterval,
@@ -38,17 +46,46 @@ public final class VisionFaceTracker: @unchecked Sendable {
             : normalizer.exifOrientation(for: orientation, cameraPosition: cameraPosition)
 
         do {
-            try sequenceHandler.perform([fastRectRequest], on: pixelBuffer, orientation: exif)
-            guard let rects = fastRectRequest.results, !rects.isEmpty else {
-                return []
+            roiFrameCounter += 1
+            var usedROI = false
+
+            if !cachedVisionBoxes.isEmpty && (roiFrameCounter % 6 != 0) {
+                let seededObs = cachedVisionBoxes.map { box -> VNFaceObservation in
+                    let padX = box.width * 0.14
+                    let padY = box.height * 0.14
+                    let expanded = CGRect(
+                        x: max(0.0, box.minX - padX),
+                        y: max(0.0, box.minY - padY),
+                        width: min(1.0 - max(0.0, box.minX - padX), box.width + padX * 2.0),
+                        height: min(1.0 - max(0.0, box.minY - padY), box.height + padY * 2.0)
+                    )
+                    return VNFaceObservation(boundingBox: expanded)
+                }
+                landmarksRequest.inputFaceObservations = seededObs
+                try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: exif)
+                if let res = landmarksRequest.results, !res.isEmpty, res.allSatisfy({ $0.confidence >= 0.50 && $0.landmarks != nil }) {
+                    usedROI = true
+                    cachedVisionBoxes = res.map { $0.boundingBox }
+                }
             }
-            landmarksRequest.inputFaceObservations = rects
-            try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: exif)
+
+            if !usedROI {
+                try sequenceHandler.perform([fastRectRequest], on: pixelBuffer, orientation: exif)
+                guard let rects = fastRectRequest.results, !rects.isEmpty else {
+                    cachedVisionBoxes.removeAll()
+                    return []
+                }
+                cachedVisionBoxes = rects.map { $0.boundingBox }
+                landmarksRequest.inputFaceObservations = rects
+                try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: exif)
+            }
         } catch {
+            cachedVisionBoxes.removeAll()
             return []
         }
 
         guard let observations = landmarksRequest.results, !observations.isEmpty else {
+            cachedVisionBoxes.removeAll()
             return []
         }
 

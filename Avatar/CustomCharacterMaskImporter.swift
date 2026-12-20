@@ -90,12 +90,13 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
             verticalOffset: 0.0,
             opacity: 1.0,
             featherRadius: 0.16,
-            colorMatchStrength: 0.45,
+            colorMatchStrength: 0.55,
             enableExpressionWarp: true,
             hasCanonicalLandmarks: hasLandmarks,
             sourceCanonicalUVs: canonicalUVs,
             sourceMouthOpenRatio: mouthOpenRatio,
-            sourceLatent512: []
+            sourceLatent512: [],
+            latentVersion: CustomCharacterMask.currentLatentVersion
         )
         return (mask, preparedImage, bestCropFace)
     }
@@ -110,11 +111,13 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
            let face = prepared.detectedFace,
            let extractedLatent = neuralEngine.extractSourceLatent(cgImage: croppedCG, face: face) {
             mask.sourceLatent512 = extractedLatent
+            mask.latentVersion = CustomCharacterMask.currentLatentVersion
+            neuralEngine.prewarmConditioner(for: mask)
         }
         return (mask, prepared.previewImage)
     }
 
-    /// Backfills the 512-D ArcFace neural embedding for previously imported masks if missing.
+    /// Backfills or upgrades the 512-D ArcFace v2 neural embedding for previously imported masks if missing or v1.
     public func upgradeMaskWithNeuralLatentIfNeeded(_ mask: CustomCharacterMask) -> CustomCharacterMask {
         guard !mask.hasNeuralEmbedding,
               let cg = loadMaskCGImage(for: mask) else {
@@ -127,6 +130,8 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
         }
         var updated = mask
         updated.sourceLatent512 = latent
+        updated.latentVersion = CustomCharacterMask.currentLatentVersion
+        neuralEngine.prewarmConditioner(for: updated)
         return updated
     }
 

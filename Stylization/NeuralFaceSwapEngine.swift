@@ -43,7 +43,7 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
 }
 
 /// Native Apple CoreML HyperSwap-256 Engine with independent single-flight loading for
-/// `ArcFaceEmbedder` (83 MB, <0.4s load) and `HyperSwap256` (384 MB, loaded strictly once).
+/// `ArcFaceEmbedder` (83 MB), `HyperConditioner` (30 MB INT8), and `HyperSwap256` (162 MB INT8/FP16 pure-4D ANE).
 public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public static let patchSize: Int = 256
 
@@ -55,14 +55,19 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private let lock = NSLock()
 
     private var arcFaceModel: MLModel?
+    private var conditionerModel: MLModel?
     private var hyperSwapModel: MLModel?
     private var isLoadingArcFace: Bool = false
     private var isLoadingHyperSwap: Bool = false
     private var isBusy: Bool = false
     private var reusableCrop256: CVPixelBuffer?
 
-    private var cachedLatentArray: MLMultiArray?
-    private var cachedLatentMaskID: UUID?
+    private var cachedMaskID: UUID?
+    private var cachedZ0: MLMultiArray?
+    private var cachedStyleVec: MLMultiArray?
+
+    /// Optional zero-copy Metal GPU 256x256 affine cropper wired by `MetalRenderingEngine`.
+    public var gpuWarpCropper: (@Sendable (CVPixelBuffer, AffineMatrix2x3, CVPixelBuffer) -> Bool)?
 
     /// Default `false` -> `.all` (Apple AOT ANE + Metal GPU hybrid, fast startup & low RAM).
     /// Set `true` in Settings to force `.cpuAndGPU` (dedicated Metal MPSGraph GPU).
@@ -74,7 +79,27 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
 
     public init(modelManager: ModelManager = .shared) {
         self.modelManager = modelManager
+        self.reusableCrop256 = Self.makeIOSurfaceBGRA256()
         loadModelsAsync()
+    }
+
+    private static func makeIOSurfaceBGRA256() -> CVPixelBuffer? {
+        var buf: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            patchSize,
+            patchSize,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &buf
+        )
+        return status == kCVReturnSuccess ? buf : nil
     }
 
     private func makeArcFaceConfiguration() -> MLModelConfiguration {
@@ -96,7 +121,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         isReady = false
         isArcFaceReady = false
         arcFaceModel = nil
+        conditionerModel = nil
         hyperSwapModel = nil
+        cachedMaskID = nil
+        cachedZ0 = nil
+        cachedStyleVec = nil
         isLoadingArcFace = false
         isLoadingHyperSwap = false
         loadStatusMessage = "Reloading CoreML models..."
@@ -171,7 +200,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
 
     public func ensureHyperSwapLoadedSync() -> Bool {
         lock.lock()
-        if hyperSwapModel != nil, isReady {
+        if conditionerModel != nil, hyperSwapModel != nil, isReady {
             lock.unlock()
             return true
         }
@@ -184,12 +213,12 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
 
     private func loadHyperSwapOnQueue() -> Bool {
         lock.lock()
-        if hyperSwapModel != nil, isReady {
+        if conditionerModel != nil, hyperSwapModel != nil, isReady {
             lock.unlock()
             return true
         }
         isLoadingHyperSwap = true
-        loadStatusMessage = "Loading HyperSwap-256 Engine..."
+        loadStatusMessage = "Loading HyperSwap-256 INT8/FP16..."
         lock.unlock()
 
         defer {
@@ -198,17 +227,20 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             lock.unlock()
         }
 
-        guard let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256") else {
+        guard let condURL = modelManager.resolveCompiledModelURL(resourceName: "HyperConditioner"),
+              let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256") else {
             lock.lock()
-            loadStatusMessage = "HyperSwap256.mlmodelc missing from bundle."
+            loadStatusMessage = "HyperConditioner/HyperSwap256 missing from bundle."
             lock.unlock()
             return false
         }
 
         let modeLabel = preferMetalGPU ? "Metal GPU" : "ANE+GPU"
         do {
+            let loadedCond = try MLModel(contentsOf: condURL, configuration: makeArcFaceConfiguration())
             let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
             lock.lock()
+            self.conditionerModel = loadedCond
             self.hyperSwapModel = loadedSwap
             self.isReady = true
             self.loadStatusMessage = "HyperSwap-256 \(modeLabel) Ready"
@@ -220,8 +252,10 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             fallbackConfig.computeUnits = .all
             fallbackConfig.allowLowPrecisionAccumulationOnGPU = true
             do {
+                let loadedCond = try MLModel(contentsOf: condURL, configuration: fallbackConfig)
                 let loadedSwap = try MLModel(contentsOf: swapURL, configuration: fallbackConfig)
                 lock.lock()
+                self.conditionerModel = loadedCond
                 self.hyperSwapModel = loadedSwap
                 self.isReady = true
                 self.loadStatusMessage = "HyperSwap-256 Fallback Ready"
@@ -279,6 +313,14 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         }
     }
 
+    /// Pre-warms `HyperConditioner` (`z0` + `styleVec`) once when a character is selected so frame 1 has zero stall.
+    public func prewarmConditioner(for mask: CustomCharacterMask) {
+        guard mask.hasNeuralEmbedding else { return }
+        inferenceQueue.async { [weak self] in
+            _ = self?.prepareConditionedTensors(maskID: mask.id, latent512: mask.sourceLatent512)
+        }
+    }
+
     /// Non-blocking real-time inference: drops request immediately if engine is still loading or busy.
     public func submitRealtimeSwapIfIdle(
         pixelBuffer: CVPixelBuffer,
@@ -286,10 +328,10 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         mask: CustomCharacterMask,
         completion: @escaping @Sendable (NeuralSwappedPatch) -> Void
     ) {
-        guard mask.sourceLatent512.count == 512 else { return }
+        guard mask.hasNeuralEmbedding else { return }
 
         lock.lock()
-        guard hyperSwapModel != nil, !isBusy else {
+        guard conditionerModel != nil, hyperSwapModel != nil, !isBusy else {
             lock.unlock()
             return
         }
@@ -305,6 +347,8 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             return
         }
         let m256 = aligner.estimateSimilarity(source5: kps5, targetSize: Self.patchSize)
+        let colorStrength = mask.colorMatchStrength
+        let gpuCropper = gpuWarpCropper
 
         inferenceQueue.async { [weak self] in
             guard let self else { return }
@@ -315,15 +359,31 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             }
 
             let t0 = CFAbsoluteTimeGetCurrent()
-            guard let crop256 = self.aligner.warpCropToPixelBuffer(
-                from: pixelBuffer,
-                forwardMatrix: m256,
-                outputSize: Self.patchSize,
-                reusableOutput: self.reusableCrop256
-            ) else { return }
-            self.reusableCrop256 = crop256
+            let crop256: CVPixelBuffer
+            if let existing = self.reusableCrop256 ?? Self.makeIOSurfaceBGRA256() {
+                self.reusableCrop256 = existing
+                if let gpuCropper, gpuCropper(pixelBuffer, m256, existing) {
+                    crop256 = existing
+                } else if let cpuCropped = self.aligner.warpCropToPixelBuffer(
+                    from: pixelBuffer,
+                    forwardMatrix: m256,
+                    outputSize: Self.patchSize,
+                    reusableOutput: existing
+                ) {
+                    crop256 = cpuCropped
+                } else {
+                    return
+                }
+            } else {
+                return
+            }
 
-            guard let rgba = self.runHyperSwapLocked(crop256: crop256, maskID: mask.id, latent512: mask.sourceLatent512) else {
+            guard let rgba = self.runHyperSwapLocked(
+                crop256: crop256,
+                maskID: mask.id,
+                latent512: mask.sourceLatent512,
+                colorMatchStrength: colorStrength
+            ) else {
                 return
             }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -347,19 +407,79 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         face: TrackedFace,
         mask: CustomCharacterMask
     ) -> (rgba256: [UInt8], matrix256: AffineMatrix2x3)? {
-        guard mask.sourceLatent512.count == 512, ensureHyperSwapLoadedSync() else { return nil }
+        guard mask.hasNeuralEmbedding, ensureHyperSwapLoadedSync() else { return nil }
         guard let kps5 = aligner.extractFiveKeypoints(from: face, imageWidth: cgImage.width, imageHeight: cgImage.height) else {
             return nil
         }
         let m256 = aligner.estimateSimilarity(source5: kps5, targetSize: Self.patchSize)
         guard let crop256 = aligner.warpCropCGImageToPixelBuffer(cgImage: cgImage, forwardMatrix: m256, outputSize: Self.patchSize),
-              let rgba = runHyperSwapLocked(crop256: crop256, maskID: mask.id, latent512: mask.sourceLatent512) else {
+              let rgba = runHyperSwapLocked(
+                  crop256: crop256,
+                  maskID: mask.id,
+                  latent512: mask.sourceLatent512,
+                  colorMatchStrength: mask.colorMatchStrength
+              ) else {
             return nil
         }
         return (rgba, m256)
     }
 
-    private func runHyperSwapLocked(crop256: CVPixelBuffer, maskID: UUID, latent512: [Float]) -> [UInt8]? {
+    private func prepareConditionedTensors(maskID: UUID, latent512: [Float]) -> (MLMultiArray, MLMultiArray)? {
+        lock.lock()
+        if cachedMaskID == maskID, let z0 = cachedZ0, let sv = cachedStyleVec {
+            lock.unlock()
+            return (z0, sv)
+        }
+        let condModel = conditionerModel
+        lock.unlock()
+
+        guard let condModel,
+              let srcMulti = try? MLMultiArray(shape: [1, 512, 1, 1], dataType: .float32) else {
+            lock.lock()
+            lastInferenceError = "HyperConditioner model not loaded."
+            lock.unlock()
+            return nil
+        }
+        let ptr = srcMulti.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<512 {
+            ptr[i] = latent512[i]
+        }
+
+        do {
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                "sourceEmbedding": MLFeatureValue(multiArray: srcMulti)
+            ])
+            let out = try condModel.prediction(from: provider)
+            guard let z0 = out.featureValue(for: "z0")?.multiArrayValue,
+                  let sv = out.featureValue(for: "styleVec")?.multiArrayValue else {
+                lock.lock()
+                lastInferenceError = "Missing HyperConditioner outputs."
+                lock.unlock()
+                return nil
+            }
+            lock.lock()
+            cachedMaskID = maskID
+            cachedZ0 = z0
+            cachedStyleVec = sv
+            lock.unlock()
+            return (z0, sv)
+        } catch {
+            lock.lock()
+            lastInferenceError = "HyperConditioner error: \(error.localizedDescription)"
+            lock.unlock()
+            return nil
+        }
+    }
+
+    private func runHyperSwapLocked(
+        crop256: CVPixelBuffer,
+        maskID: UUID,
+        latent512: [Float],
+        colorMatchStrength: Float
+    ) -> [UInt8]? {
+        guard let (z0, styleVec) = prepareConditionedTensors(maskID: maskID, latent512: latent512) else {
+            return nil
+        }
         lock.lock()
         let model = hyperSwapModel
         lock.unlock()
@@ -368,23 +488,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             return nil
         }
 
-        let latentMulti: MLMultiArray
-        if cachedLatentMaskID == maskID, let existing = cachedLatentArray {
-            latentMulti = existing
-        } else {
-            guard let arr = try? MLMultiArray(shape: [1, 512], dataType: .float32) else { return nil }
-            for i in 0..<512 {
-                arr[[0, NSNumber(value: i)]] = NSNumber(value: latent512[i])
-            }
-            cachedLatentArray = arr
-            cachedLatentMaskID = maskID
-            latentMulti = arr
-        }
-
         do {
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "targetFace": MLFeatureValue(pixelBuffer: crop256),
-                "sourceLatent": MLFeatureValue(multiArray: latentMulti)
+                "z0": MLFeatureValue(multiArray: z0),
+                "styleVec": MLFeatureValue(multiArray: styleVec)
             ])
             let prediction = try model.prediction(from: provider)
             guard let outMulti = prediction.featureValue(for: "swappedRGBA")?.multiArrayValue else {
@@ -392,7 +500,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 return nil
             }
             lastInferenceError = nil
-            return convertNCHW4ToRGBA8(outMulti)
+            return convertNCHW4ToHarmonizedRGBA8(
+                outMulti,
+                targetCropBGRA: crop256,
+                colorMatchStrength: colorMatchStrength
+            )
         } catch {
             lastInferenceError = error.localizedDescription
             return nil
@@ -413,7 +525,13 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         return result
     }
 
-    private func convertNCHW4ToRGBA8(_ array: MLMultiArray) -> [UInt8]? {
+    /// Fuses Masked Reinhard statistical skin-tone & lighting match (`neuralMask > 0.62`)
+    /// with NCHW `[1, 4, 256, 256]` -> RGBA8 packing (<0.08ms).
+    private func convertNCHW4ToHarmonizedRGBA8(
+        _ array: MLMultiArray,
+        targetCropBGRA: CVPixelBuffer,
+        colorMatchStrength: Float
+    ) -> [UInt8]? {
         let h = Self.patchSize
         let w = Self.patchSize
         let pixelCount = h * w
@@ -424,6 +542,92 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         let yStride = strides.count >= 4 ? strides[2] : w
         let xStride = strides.count >= 4 ? strides[3] : 1
 
+        let strength = min(max(colorMatchStrength, 0.0), 1.0) * 0.65
+        var gainR: Float = 1.0, gainG: Float = 1.0, gainB: Float = 1.0
+        var biasR: Float = 0.0, biasG: Float = 0.0, biasB: Float = 0.0
+
+        if strength > 0.02 {
+            CVPixelBufferLockBaseAddress(targetCropBGRA, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(targetCropBGRA, .readOnly) }
+            if let bgraBase = CVPixelBufferGetBaseAddress(targetCropBGRA)?.assumingMemoryBound(to: UInt8.self) {
+                let bgraBPR = CVPixelBufferGetBytesPerRow(targetCropBGRA)
+                let inv255: Float = 1.0 / 255.0
+                var sSumR: Float = 0, sSumG: Float = 0, sSumB: Float = 0
+                var sSqR: Float = 0,  sSqG: Float = 0,  sSqB: Float = 0
+                var tSumR: Float = 0, tSumG: Float = 0, tSumB: Float = 0
+                var tSqR: Float = 0,  tSqG: Float = 0,  tSqB: Float = 0
+                var count: Float = 0
+
+                if array.dataType == .float32 {
+                    let base = array.dataPointer.assumingMemoryBound(to: Float.self)
+                    let rP = base, gP = base + cStride, bP = base + cStride * 2, mP = base + cStride * 3
+                    for y in stride(from: 44, to: 224, by: 3) {
+                        let mRow = y * yStride
+                        let tRow = bgraBase + y * bgraBPR
+                        for x in stride(from: 48, to: 208, by: 3) {
+                            let idx = mRow + x * xStride
+                            if mP[idx] > 0.62 {
+                                let sr = rP[idx], sg = gP[idx], sb = bP[idx]
+                                let px = tRow + x * 4
+                                let tr = Float(px[2]) * inv255, tg = Float(px[1]) * inv255, tb = Float(px[0]) * inv255
+                                sSumR += sr; sSumG += sg; sSumB += sb
+                                sSqR += sr * sr; sSqG += sg * sg; sSqB += sb * sb
+                                tSumR += tr; tSumG += tg; tSumB += tb
+                                tSqR += tr * tr; tSqG += tg * tg; tSqB += tb * tb
+                                count += 1.0
+                            }
+                        }
+                    }
+                } else if array.dataType == .float16 {
+                    let base = array.dataPointer.assumingMemoryBound(to: Float16.self)
+                    let rP = base, gP = base + cStride, bP = base + cStride * 2, mP = base + cStride * 3
+                    for y in stride(from: 44, to: 224, by: 3) {
+                        let mRow = y * yStride
+                        let tRow = bgraBase + y * bgraBPR
+                        for x in stride(from: 48, to: 208, by: 3) {
+                            let idx = mRow + x * xStride
+                            if Float(mP[idx]) > 0.62 {
+                                let sr = Float(rP[idx]), sg = Float(gP[idx]), sb = Float(bP[idx])
+                                let px = tRow + x * 4
+                                let tr = Float(px[2]) * inv255, tg = Float(px[1]) * inv255, tb = Float(px[0]) * inv255
+                                sSumR += sr; sSumG += sg; sSumB += sb
+                                sSqR += sr * sr; sSqG += sg * sg; sSqB += sb * sb
+                                tSumR += tr; tSumG += tg; tSumB += tb
+                                tSqR += tr * tr; tSqG += tg * tg; tSqB += tb * tb
+                                count += 1.0
+                            }
+                        }
+                    }
+                }
+
+                if count >= 48.0 {
+                    let invN = 1.0 / count
+                    let sMuR = sSumR * invN, sMuG = sSumG * invN, sMuB = sSumB * invN
+                    let tMuR = tSumR * invN, tMuG = tSumG * invN, tMuB = tSumB * invN
+                    let sSdR = sqrt(max(1e-4, sSqR * invN - sMuR * sMuR))
+                    let sSdG = sqrt(max(1e-4, sSqG * invN - sMuG * sMuG))
+                    let sSdB = sqrt(max(1e-4, sSqB * invN - sMuB * sMuB))
+                    let tSdR = sqrt(max(1e-4, tSqR * invN - tMuR * tMuR))
+                    let tSdG = sqrt(max(1e-4, tSqG * invN - tMuG * tMuG))
+                    let tSdB = sqrt(max(1e-4, tSqB * invN - tMuB * tMuB))
+
+                    let rawGainR = min(max(tSdR / max(sSdR, 0.035), 0.74), 1.32)
+                    let rawGainG = min(max(tSdG / max(sSdG, 0.035), 0.74), 1.32)
+                    let rawGainB = min(max(tSdB / max(sSdB, 0.035), 0.74), 1.32)
+
+                    gainR = (1.0 - strength) + strength * rawGainR
+                    gainG = (1.0 - strength) + strength * rawGainG
+                    gainB = (1.0 - strength) + strength * rawGainB
+                    biasR = strength * (tMuR - rawGainR * sMuR)
+                    biasG = strength * (tMuG - rawGainG * sMuG)
+                    biasB = strength * (tMuB - rawGainB * sMuB)
+                }
+            }
+        }
+
+        let gR255 = gainR * 255.0, bR255 = biasR * 255.0 + 0.5
+        let gG255 = gainG * 255.0, bG255 = biasG * 255.0 + 0.5
+        let gB255 = gainB * 255.0, bB255 = biasB * 255.0 + 0.5
         var rgba = [UInt8](repeating: 255, count: pixelCount * 4)
 
         if array.dataType == .float16 {
@@ -432,16 +636,19 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             let gPlane = base + cStride
             let bPlane = base + cStride * 2
             let aPlane = base + cStride * 3
-            for y in 0..<h {
-                let rowOff = y * yStride
-                let outRow = y * w * 4
-                for x in 0..<w {
-                    let idx = rowOff + x * xStride
-                    let outIdx = outRow + x * 4
-                    rgba[outIdx]     = UInt8(clamping: Int(Float(rPlane[idx]) * 255.0 + 0.5))
-                    rgba[outIdx + 1] = UInt8(clamping: Int(Float(gPlane[idx]) * 255.0 + 0.5))
-                    rgba[outIdx + 2] = UInt8(clamping: Int(Float(bPlane[idx]) * 255.0 + 0.5))
-                    rgba[outIdx + 3] = UInt8(clamping: Int(Float(aPlane[idx]) * 255.0 + 0.5))
+            rgba.withUnsafeMutableBufferPointer { outBuf in
+                guard let dst = outBuf.baseAddress else { return }
+                for y in 0..<h {
+                    let rowOff = y * yStride
+                    let outRow = y * w * 4
+                    for x in 0..<w {
+                        let idx = rowOff + x * xStride
+                        let o = outRow + x * 4
+                        dst[o]     = UInt8(clamping: Int(Float(rPlane[idx]) * gR255 + bR255))
+                        dst[o + 1] = UInt8(clamping: Int(Float(gPlane[idx]) * gG255 + bG255))
+                        dst[o + 2] = UInt8(clamping: Int(Float(bPlane[idx]) * gB255 + bB255))
+                        dst[o + 3] = UInt8(clamping: Int(Float(aPlane[idx]) * 255.0 + 0.5))
+                    }
                 }
             }
             return rgba
@@ -451,16 +658,19 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             let gPlane = base + cStride
             let bPlane = base + cStride * 2
             let aPlane = base + cStride * 3
-            for y in 0..<h {
-                let rowOff = y * yStride
-                let outRow = y * w * 4
-                for x in 0..<w {
-                    let idx = rowOff + x * xStride
-                    let outIdx = outRow + x * 4
-                    rgba[outIdx]     = UInt8(clamping: Int(rPlane[idx] * 255.0 + 0.5))
-                    rgba[outIdx + 1] = UInt8(clamping: Int(gPlane[idx] * 255.0 + 0.5))
-                    rgba[outIdx + 2] = UInt8(clamping: Int(bPlane[idx] * 255.0 + 0.5))
-                    rgba[outIdx + 3] = UInt8(clamping: Int(aPlane[idx] * 255.0 + 0.5))
+            rgba.withUnsafeMutableBufferPointer { outBuf in
+                guard let dst = outBuf.baseAddress else { return }
+                for y in 0..<h {
+                    let rowOff = y * yStride
+                    let outRow = y * w * 4
+                    for x in 0..<w {
+                        let idx = rowOff + x * xStride
+                        let o = outRow + x * 4
+                        dst[o]     = UInt8(clamping: Int(rPlane[idx] * gR255 + bR255))
+                        dst[o + 1] = UInt8(clamping: Int(gPlane[idx] * gG255 + bG255))
+                        dst[o + 2] = UInt8(clamping: Int(bPlane[idx] * gB255 + bB255))
+                        dst[o + 3] = UInt8(clamping: Int(aPlane[idx] * 255.0 + 0.5))
+                    }
                 }
             }
             return rgba

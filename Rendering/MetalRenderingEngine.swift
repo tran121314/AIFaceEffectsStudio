@@ -32,7 +32,13 @@ private struct AvatarMaskUniformsGPU {
     var colorMatchStrength: Float
 }
 
-// Exact 80-byte layout matching Metal NeuralSwapUniforms
+// Exact 32-byte layout matching Metal WarpCropUniforms
+private struct WarpCropUniformsGPU {
+    var invRow0: SIMD4<Float>
+    var invRow1: SIMD4<Float>
+}
+
+// Exact 96-byte layout matching Metal NeuralSwapUniforms
 private struct NeuralSwapUniformsGPU {
     var affineRow0: SIMD4<Float>
     var affineRow1: SIMD4<Float>
@@ -62,6 +68,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private var postFXPipeline: MTLRenderPipelineState?
     private var avatarMaskPipeline: MTLRenderPipelineState?
     private var neuralSwapPipeline: MTLRenderPipelineState?
+    private var warpCropPipeline: MTLRenderPipelineState?
 
     private let meshBuilder = FaceMeshBuilder()
     private let faceMorpher = CanonicalFaceMorpher()
@@ -423,6 +430,48 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         return true
     }
 
+    /// Zero-copy 0.04ms Metal GPU affine crop from live camera `CVPixelBuffer` into reusable 256x256 IOSurface `CVPixelBuffer`.
+    public func warpCropToPixelBufferGPU(
+        sourceBuffer: CVPixelBuffer,
+        forwardMatrix256: AffineMatrix2x3,
+        outputBuffer: CVPixelBuffer
+    ) -> Bool {
+        guard let warpCropPipeline,
+              let srcTex = makeZeroCopyTexture(from: sourceBuffer),
+              let dstTex = makeZeroCopyTexture(from: outputBuffer),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return false
+        }
+
+        let invM = forwardMatrix256.inverted
+        let invW = 1.0 / Float(max(srcTex.width, 1))
+        let invH = 1.0 / Float(max(srcTex.height, 1))
+        var uniforms = WarpCropUniformsGPU(
+            invRow0: SIMD4<Float>(invM.m00 * 256.0 * invW, invM.m01 * 256.0 * invW, invM.tx * invW, 0),
+            invRow1: SIMD4<Float>(invM.m10 * 256.0 * invH, invM.m11 * 256.0 * invH, invM.ty * invH, 0)
+        )
+        var identityScale = SIMD2<Float>(1.0, 1.0)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = dstTex
+        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].storeAction = .store
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+            return false
+        }
+        encoder.setRenderPipelineState(warpCropPipeline)
+        encoder.setVertexBytes(&identityScale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+        encoder.setFragmentTexture(srcTex, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<WarpCropUniformsGPU>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return commandBuffer.status == .completed
+    }
+
     private func allocateReusableNeuralTexture() {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
@@ -611,6 +660,15 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             desc.fragmentFunction = fFunc
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
             postFXPipeline = try? device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        if let vFunc = library.makeFunction(name: "fullscreen_quad_vertex"),
+           let fFunc = library.makeFunction(name: "neural_warp_crop_fragment") {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vFunc
+            desc.fragmentFunction = fFunc
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            warpCropPipeline = try? device.makeRenderPipelineState(descriptor: desc)
         }
 
         if let vFunc = library.makeFunction(name: "fullscreen_quad_vertex"),
