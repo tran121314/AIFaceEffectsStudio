@@ -31,7 +31,7 @@ public struct AvatarStudioView: View {
                                         appState.selectCustomCharacter(mask)
                                     } label: {
                                         VStack(spacing: 6) {
-                                            if let img = appState.storageManager.loadCustomMaskImage(fileName: mask.imageFileName) {
+                                            if let img = appState.thumbnailImage(for: mask) {
                                                 Image(uiImage: img)
                                                     .resizable()
                                                     .scaledToFill()

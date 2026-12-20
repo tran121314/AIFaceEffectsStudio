@@ -55,7 +55,16 @@ public struct MetalCameraPreviewView: UIViewRepresentable {
             }
 
             let snapshot = renderBridge.snapshot()
-            guard snapshot.pixelBuffer != nil else { return }
+            guard snapshot.pixelBuffer != nil else {
+                // Present a steady cleared dark frame before first camera buffer arrives (prevents swapchain strobe/flicker)
+                if let queue = engine.commandQueue.makeCommandBuffer(),
+                   let encoder = queue.makeRenderCommandEncoder(descriptor: rpd) {
+                    encoder.endEncoding()
+                    queue.present(drawable)
+                    queue.commit()
+                }
+                return
+            }
 
             let bridge = renderBridge
             engine.renderLiveSnapshot(

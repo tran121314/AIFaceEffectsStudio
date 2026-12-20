@@ -19,19 +19,12 @@ public final class StudioAppState: ObservableObject {
     }
     @Published public var customCharacterMasks: [CustomCharacterMask] = []
     @Published public var isRecordingLiveVideo: Bool = false
-    @Published public var statusBanner: String? {
-        didSet {
-            guard let msg = statusBanner else { return }
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
-                if self?.statusBanner == msg {
-                    self?.statusBanner = nil
-                }
-            }
-        }
-    }
+    @Published public var statusBanner: String?
     @Published public var storageUsageBytes: Int64 = 0
     @Published public var neuralEngineStatus: String = "Initializing..."
+
+    private var cachedMaskThumbnails: [UUID: UIImage] = [:]
+    private var bannerDismissTask: Task<Void, Never>?
 
     public let renderBridge = RealtimeRenderBridge()
     public let cameraCoordinator = CameraSessionCoordinator()
@@ -76,9 +69,67 @@ public final class StudioAppState: ObservableObject {
 
         self.customCharacterMasks = storageManager.loadCustomMasksIndex()
         self.storageUsageBytes = storageManager.totalStorageBytes()
+        preloadMaskThumbnails()
         syncConfigToBridge()
         wirePipelines()
         startTelemetryPolling()
+    }
+
+    public func setStatusBanner(_ message: String?, autoDismissSeconds: Double? = 3.5) {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        if statusBanner != message {
+            statusBanner = message
+        }
+        guard let message, let seconds = autoDismissSeconds, seconds > 0 else { return }
+        bannerDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if self?.statusBanner == message {
+                self?.statusBanner = nil
+            }
+        }
+    }
+
+    public func thumbnailImage(for mask: CustomCharacterMask) -> UIImage? {
+        if let cached = cachedMaskThumbnails[mask.id] {
+            return cached
+        }
+        guard let full = storageManager.loadCustomMaskImage(fileName: mask.imageFileName) else {
+            return nil
+        }
+        let thumb = Self.makeSmallThumbnail(from: full, size: 96)
+        cachedMaskThumbnails[mask.id] = thumb
+        return thumb
+    }
+
+    private func preloadMaskThumbnails() {
+        let masks = customCharacterMasks
+        let storage = storageManager
+        Task.detached(priority: .utility) { [weak self] in
+            var loaded: [UUID: UIImage] = [:]
+            for m in masks {
+                if let full = storage.loadCustomMaskImage(fileName: m.imageFileName) {
+                    loaded[m.id] = Self.makeSmallThumbnail(from: full, size: 96)
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for (k, v) in loaded {
+                    self.cachedMaskThumbnails[k] = v
+                }
+            }
+        }
+    }
+
+    nonisolated private static func makeSmallThumbnail(from image: UIImage, size: CGFloat) -> UIImage {
+        let target = CGSize(width: size, height: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2.0
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
     }
 
     private func syncConfigToBridge() {
@@ -92,35 +143,47 @@ public final class StudioAppState: ObservableObject {
     }
 
     private func startTelemetryPolling() {
-        // Update SwiftUI telemetry UI at 4 Hz (250ms) so @Published never chokes 60 FPS Metal rendering
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // Update SwiftUI telemetry UI at 2 Hz (500ms) and only publish on meaningful change
+        // so SwiftUI never thrashes or flickers while Metal renders at 60 FPS.
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let m = self.renderBridge.metrics()
-                self.telemetry.fps = m.fps
-                self.telemetry.renderTimeMs = m.renderMs
+                var next = self.telemetry
+                let roundedFPS = m.fps.rounded()
+                if next.fps != roundedFPS { next.fps = roundedFPS }
+                let roundedRenderMs = (m.renderMs * 10.0).rounded() / 10.0
+                if next.renderTimeMs != roundedRenderMs { next.renderTimeMs = roundedRenderMs }
                 if m.neuralMs > 0 {
-                    self.telemetry.aiProcessingMs = m.neuralMs
+                    let roundedAI = (m.neuralMs * 10.0).rounded() / 10.0
+                    if next.aiProcessingMs != roundedAI { next.aiProcessingMs = roundedAI }
                 }
-                self.telemetry.facesDetected = m.facesCount
-                self.telemetry.droppedFrames = self.cameraCoordinator.droppedFrames
+                if next.facesDetected != m.facesCount { next.facesDetected = m.facesCount }
+                let drops = self.cameraCoordinator.droppedFrames
+                if next.droppedFrames != drops { next.droppedFrames = drops }
+                if next != self.telemetry {
+                    self.telemetry = next
+                }
+
                 let statusMsg = self.neuralSwapEngine.loadStatusMessage
                 if self.neuralEngineStatus != statusMsg {
                     self.neuralEngineStatus = statusMsg
                 }
-                if let err = self.neuralSwapEngine.lastInferenceError,
-                   self.effectConfig.avatarEffect == .customCharacterMask,
-                   self.statusBanner == nil {
-                    self.statusBanner = "Neural error: \(err)"
-                } else if self.effectConfig.avatarEffect == .customCharacterMask,
-                          !self.neuralSwapEngine.isReady,
-                          (self.statusBanner == nil || self.statusBanner?.contains("Loading") == true || self.statusBanner?.contains("Starting") == true) {
-                    self.statusBanner = statusMsg
-                } else if self.effectConfig.avatarEffect == .customCharacterMask,
-                          self.neuralSwapEngine.isReady,
-                          let current = self.statusBanner,
-                          (current.contains("Loading") || current.contains("Starting")) {
-                    self.statusBanner = statusMsg
+
+                guard self.effectConfig.avatarEffect == .customCharacterMask else { return }
+                if let err = self.neuralSwapEngine.lastInferenceError {
+                    let errBanner = "Neural error: \(err)"
+                    if self.statusBanner != errBanner {
+                        self.setStatusBanner(errBanner, autoDismissSeconds: nil)
+                    }
+                } else if !self.neuralSwapEngine.isReady {
+                    // Keep loading banner steady (no 3.5s dismiss/reappear flicker loop!)
+                    if self.statusBanner != statusMsg {
+                        self.setStatusBanner(statusMsg, autoDismissSeconds: nil)
+                    }
+                } else if let current = self.statusBanner,
+                          (current.contains("Loading") || current.contains("Starting") || current.hasPrefix("Neural error:")) {
+                    self.setStatusBanner(statusMsg, autoDismissSeconds: 3.0)
                 }
             }
         }
@@ -140,8 +203,11 @@ public final class StudioAppState: ObservableObject {
         let neural = neuralSwapEngine
         let reportTrackMs: @Sendable (Double) -> Void = { [weak self] ms in
             guard let owner = self else { return }
+            let rounded = (ms * 10.0).rounded() / 10.0
             Task { @MainActor in
-                owner.telemetry.aiProcessingMs = ms
+                if abs(owner.telemetry.aiProcessingMs - rounded) >= 1.5 {
+                    owner.telemetry.aiProcessingMs = rounded
+                }
             }
         }
 
@@ -177,7 +243,7 @@ public final class StudioAppState: ObservableObject {
                 self.telemetry.thermalState = state
                 if state == .serious || state == .critical {
                     self.cameraCoordinator.applyQuality(decision.recommendedQuality, fps: decision.recommendedFPS)
-                    self.statusBanner = "Thermal protection active: adapted quality."
+                    self.setStatusBanner("Thermal protection active: adapted quality.")
                 }
             }
         }
@@ -207,7 +273,7 @@ public final class StudioAppState: ObservableObject {
         audioEngine.playShutterClick()
         let snap = renderBridge.snapshot()
         guard let buffer = snap.pixelBuffer else {
-            statusBanner = "No camera frame available yet."
+            setStatusBanner("No camera frame available yet.")
             return
         }
         let ci = CIImage(cvPixelBuffer: buffer)
@@ -226,15 +292,15 @@ public final class StudioAppState: ObservableObject {
             )
         }.value
         guard let processed else {
-            statusBanner = "Failed to render photo."
+            setStatusBanner("Failed to render photo.")
             return
         }
 
         do {
             try await photoPipeline.saveToPhotoLibrary(processed)
-            statusBanner = "Photo saved with AI GENERATED EFFECT label."
+            setStatusBanner("Photo saved with AI GENERATED EFFECT label.")
         } catch {
-            statusBanner = error.localizedDescription
+            setStatusBanner(error.localizedDescription)
         }
     }
 
@@ -249,22 +315,22 @@ public final class StudioAppState: ObservableObject {
             }
             metalEngine?.isRecordingActive = true
             isRecordingLiveVideo = true
-            statusBanner = "Recording live MP4..."
+            setStatusBanner("Recording live MP4...", autoDismissSeconds: nil)
         } else {
             metalEngine?.isRecordingActive = false
             metalEngine?.onRecordedFrame = nil
             isRecordingLiveVideo = false
-            statusBanner = "Saving video..."
+            setStatusBanner("Saving video...", autoDismissSeconds: nil)
             if let savedURL = await liveVideoRecorder.stop() {
                 do {
                     try await saveVideoURLToPhotos(savedURL)
-                    statusBanner = "Live video saved to Photos."
+                    setStatusBanner("Live video saved to Photos.")
                 } catch {
-                    statusBanner = error.localizedDescription
+                    setStatusBanner(error.localizedDescription)
                 }
                 try? FileManager.default.removeItem(at: savedURL)
             } else {
-                statusBanner = "Recording stopped (no frames captured)."
+                setStatusBanner("Recording stopped (no frames captured).")
             }
         }
     }
@@ -283,7 +349,7 @@ public final class StudioAppState: ObservableObject {
 
     /// Imports any person/character face with instant thumbnail insertion (<50ms) and async ArcFace 512-D extraction.
     public func importAndActivateCustomCharacter(image: UIImage, name: String) {
-        statusBanner = "Detecting face..."
+        setStatusBanner("Detecting face...", autoDismissSeconds: nil)
         let importer = customMaskImporter
         let neural = neuralSwapEngine
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -292,6 +358,7 @@ public final class StudioAppState: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.customCharacterMasks.insert(prepared.mask, at: 0)
+                    self.cachedMaskThumbnails[prepared.mask.id] = Self.makeSmallThumbnail(from: prepared.previewImage, size: 96)
                     try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
                     if let cg = prepared.previewImage.cgImage {
                         self.metalEngine?.registerCustomMaskTexture(id: prepared.mask.id.uuidString, cgImage: cg)
@@ -300,9 +367,9 @@ public final class StudioAppState: ObservableObject {
                     self.effectConfig.activeCustomMask = prepared.mask
                     self.effectConfig.avatarEffect = .customCharacterMask
                     self.storageUsageBytes = self.storageManager.totalStorageBytes()
-                    self.statusBanner = prepared.detectedFace != nil
+                    self.setStatusBanner(prepared.detectedFace != nil
                         ? "Extracting ArcFace AI identity..."
-                        : "No face detected in photo."
+                        : "No face detected in photo.", autoDismissSeconds: prepared.detectedFace != nil ? nil : 3.5)
                 }
 
                 guard let croppedCG = prepared.previewImage.cgImage,
@@ -325,13 +392,13 @@ public final class StudioAppState: ObservableObject {
                         self.effectConfig.activeCustomMask = updated
                         self.effectConfig.avatarEffect = .customCharacterMask
                     }
-                    self.statusBanner = neural.isReady
+                    self.setStatusBanner(neural.isReady
                         ? (neural.isGPENReady ? "HyperSwap-1C + GPEN-256 HD Active: '\(updated.name)'" : "HyperSwap-1C Active: '\(updated.name)'")
-                        : "Identity ready • \(neural.loadStatusMessage)"
+                        : "Identity ready • \(neural.loadStatusMessage)", autoDismissSeconds: neural.isReady ? 3.5 : nil)
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.statusBanner = "Import failed: \(error.localizedDescription)"
+                    self?.setStatusBanner("Import failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -346,13 +413,13 @@ public final class StudioAppState: ObservableObject {
         }
         if mask.hasNeuralEmbedding {
             neuralSwapEngine.prewarmConditioner(for: mask)
-            statusBanner = neuralSwapEngine.isReady
+            setStatusBanner(neuralSwapEngine.isReady
                 ? (neuralSwapEngine.isGPENReady ? "HyperSwap-1C + GPEN-256 HD: '\(mask.name)'" : "HyperSwap-1C Active: '\(mask.name)'")
-                : "Selected '\(mask.name)' • \(neuralSwapEngine.loadStatusMessage)"
+                : "Selected '\(mask.name)' • \(neuralSwapEngine.loadStatusMessage)", autoDismissSeconds: neuralSwapEngine.isReady ? 3.0 : nil)
         } else {
             let importer = customMaskImporter
             let neural = neuralSwapEngine
-            statusBanner = "Extracting ArcFace AI identity..."
+            setStatusBanner("Extracting ArcFace AI identity...", autoDismissSeconds: nil)
             Task.detached(priority: .userInitiated) { [weak self] in
                 let upgraded = importer.upgradeMaskWithNeuralLatentIfNeeded(mask)
                 await MainActor.run { [weak self] in
@@ -365,11 +432,11 @@ public final class StudioAppState: ObservableObject {
                         if self.effectConfig.activeCustomMask?.id == mask.id {
                             self.effectConfig.activeCustomMask = upgraded
                         }
-                        self.statusBanner = neural.isReady
+                        self.setStatusBanner(neural.isReady
                             ? (neural.isGPENReady ? "HyperSwap-1C + GPEN-256 HD: '\(upgraded.name)'" : "HyperSwap-1C Active: '\(upgraded.name)'")
-                            : "Identity ready • \(neural.loadStatusMessage)"
+                            : "Identity ready • \(neural.loadStatusMessage)", autoDismissSeconds: neural.isReady ? 3.0 : nil)
                     } else {
-                        self.statusBanner = "Could not detect face for AI swap."
+                        self.setStatusBanner("Could not detect face for AI swap.")
                     }
                 }
             }
@@ -378,13 +445,13 @@ public final class StudioAppState: ObservableObject {
 
     /// Fuses an additional photo/angle into an existing character's ArcFace 512-D embedding (FaceFusion `get_average_face`).
     public func addAngleToCustomCharacter(_ mask: CustomCharacterMask, image: UIImage) {
-        statusBanner = "Fusing new angle into '\(mask.name)'..."
+        setStatusBanner("Fusing new angle into '\(mask.name)'...", autoDismissSeconds: nil)
         let neural = neuralSwapEngine
         Task.detached(priority: .userInitiated) { [weak self] in
             let upright = image.normalizedUpImage(maxDimension: 1800)
             guard let cg = upright.cgImage else {
                 await MainActor.run { [weak self] in
-                    self?.statusBanner = "Could not decode image."
+                    self?.setStatusBanner("Could not decode image.")
                 }
                 return
             }
@@ -393,7 +460,7 @@ public final class StudioAppState: ObservableObject {
             guard let best = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }),
                   let newLatent = neural.extractSourceLatent(cgImage: cg, face: best) else {
                 await MainActor.run { [weak self] in
-                    self?.statusBanner = "No face detected in additional angle."
+                    self?.setStatusBanner("No face detected in additional angle.")
                 }
                 return
             }
@@ -421,7 +488,7 @@ public final class StudioAppState: ObservableObject {
                 if self.effectConfig.activeCustomMask?.id == updated.id {
                     self.effectConfig.activeCustomMask = updated
                 }
-                self.statusBanner = "Fused \(updated.sourceAngleCount) angles into '\(updated.name)' for sharper likeness!"
+                self.setStatusBanner("Fused \(updated.sourceAngleCount) angles into '\(updated.name)' for sharper likeness!")
             }
         }
     }
@@ -430,15 +497,16 @@ public final class StudioAppState: ObservableObject {
         do {
             try lifecycleManager.wipeAllUserData()
             customCharacterMasks.removeAll()
+            cachedMaskThumbnails.removeAll()
             renderBridge.clearNeuralPatch()
             if effectConfig.avatarEffect == .customCharacterMask {
                 effectConfig.avatarEffect = .none
                 effectConfig.activeCustomMask = nil
             }
             storageUsageBytes = storageManager.totalStorageBytes()
-            statusBanner = "All local data and caches erased."
+            setStatusBanner("All local data and caches erased.")
         } catch {
-            statusBanner = "Failed to wipe data: \(error.localizedDescription)"
+            setStatusBanner("Failed to wipe data: \(error.localizedDescription)")
         }
     }
 }

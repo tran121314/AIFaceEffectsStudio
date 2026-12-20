@@ -19,14 +19,20 @@ public struct LiveStudioView: View {
             if !appState.effectConfig.cleanPreview {
                 VStack(spacing: 12) {
                     topTelemetryBar
-                    if let banner = appState.statusBanner {
-                        Text(banner)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.cyan)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
+                    ZStack {
+                        if let banner = appState.statusBanner {
+                            Text(banner)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.cyan)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
                     }
+                    .frame(minHeight: 30)
+                    .animation(nil, value: appState.statusBanner)
                     Spacer()
                     if appState.effectConfig.showBeforeAfterSplit {
                         splitSliderControl
@@ -139,7 +145,7 @@ public struct LiveStudioView: View {
                             appState.selectCustomCharacter(mask)
                         } label: {
                             VStack(spacing: 3) {
-                                if let img = appState.storageManager.loadCustomMaskImage(fileName: mask.imageFileName) {
+                                if let img = appState.thumbnailImage(for: mask) {
                                     Image(uiImage: img)
                                         .resizable()
                                         .scaledToFill()
