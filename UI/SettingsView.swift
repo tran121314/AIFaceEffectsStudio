@@ -5,7 +5,7 @@ public struct SettingsView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var confirmWipe = false
     @State private var showModelImporter = false
-    @State private var dedicatedANE: Bool = true
+    @State private var preferMetalGPU: Bool = true
     @State private var compileStatus: String?
 
     public init(appState: StudioAppState) {
@@ -40,12 +40,12 @@ public struct SettingsView: View {
                     Toggle("Studio Sound Effects", isOn: $appState.soundEffectsEnabled)
                 }
 
-                Section("Apple Neural Engine (Core ML)") {
+                Section("Core ML Hardware Acceleration") {
                     LabeledContent("Engine Status", value: appState.neuralSwapEngine.loadStatusMessage)
 
-                    Toggle("Dedicated ANE Mode (.cpuAndNeuralEngine)", isOn: $dedicatedANE)
-                        .onChange(of: dedicatedANE) { newValue in
-                            appState.neuralSwapEngine.preferDedicatedANE = newValue
+                    Toggle("Dedicated Metal GPU (.cpuAndGPU)", isOn: $preferMetalGPU)
+                        .onChange(of: preferMetalGPU) { newValue in
+                            appState.neuralSwapEngine.preferMetalGPU = newValue
                             appState.neuralSwapEngine.reloadModels()
                         }
 
@@ -109,7 +109,7 @@ public struct SettingsView: View {
                         do {
                             _ = try await appState.modelManager.compileAndPersistOnDeviceModel(
                                 at: url,
-                                targetName: "InSwapper128"
+                                targetName: "HyperSwap256"
                             )
                             appState.neuralSwapEngine.reloadModels()
                             compileStatus = "On-device CoreML compilation succeeded & activated!"

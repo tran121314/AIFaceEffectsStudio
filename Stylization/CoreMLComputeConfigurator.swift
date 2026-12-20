@@ -38,6 +38,8 @@ public struct CoreMLComputeConfigurator: Sendable {
                 return "MLProgram (Float16/MIL) ComputePlan Verified"
             case .pipeline:
                 return "Pipeline ComputePlan Verified"
+            case .unsupported:
+                return "Unsupported MLModelStructure"
             @unknown default:
                 return "Unknown MLModelStructure"
             }

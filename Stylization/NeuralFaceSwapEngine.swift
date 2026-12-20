@@ -65,6 +65,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private var cachedLatentArray: MLMultiArray?
     private var cachedLatentMaskID: UUID?
 
+    public var preferMetalGPU: Bool = true
     public private(set) var isReady: Bool = false
     public private(set) var loadStatusMessage: String = "Compiling CoreML GPU Plan..."
 
@@ -77,7 +78,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private func makeOptimalConfiguration() -> MLModelConfiguration {
         let config = MLModelConfiguration()
         // CRITICAL: .cpuAndGPU runs FP16 MLProgram on Apple Metal MPSGraph without ANE SRAM spill -> CPU fallback.
-        config.computeUnits = .cpuAndGPU
+        config.computeUnits = preferMetalGPU ? .cpuAndGPU : .all
         config.allowLowPrecisionAccumulationOnGPU = true
         return config
     }
