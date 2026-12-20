@@ -53,6 +53,12 @@ public final class VideoProcessingPipeline: @unchecked Sendable {
         return isCancelledFlag
     }
 
+    private func resetCancelState() {
+        lock.lock()
+        isCancelledFlag = false
+        lock.unlock()
+    }
+
     public func processVideo(
         inputURL: URL,
         outputURL: URL,
@@ -60,9 +66,7 @@ public final class VideoProcessingPipeline: @unchecked Sendable {
         preserveAudio: Bool = true,
         progressHandler: @escaping @Sendable (VideoExportProgress) -> Void
     ) async throws -> URL {
-        lock.lock()
-        isCancelledFlag = false
-        lock.unlock()
+        resetCancelState()
 
         let asset = AVURLAsset(url: inputURL)
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
