@@ -30,6 +30,7 @@ public final class StudioAppState: ObservableObject {
         }
     }
     @Published public var storageUsageBytes: Int64 = 0
+    @Published public var neuralEngineStatus: String = "Initializing..."
 
     public let renderBridge = RealtimeRenderBridge()
     public let cameraCoordinator = CameraSessionCoordinator()
@@ -100,20 +101,23 @@ public final class StudioAppState: ObservableObject {
                 }
                 self.telemetry.facesDetected = m.facesCount
                 self.telemetry.droppedFrames = self.cameraCoordinator.droppedFrames
+                let statusMsg = self.neuralSwapEngine.loadStatusMessage
+                if self.neuralEngineStatus != statusMsg {
+                    self.neuralEngineStatus = statusMsg
+                }
                 if let err = self.neuralSwapEngine.lastInferenceError,
                    self.effectConfig.avatarEffect == .customCharacterMask,
                    self.statusBanner == nil {
                     self.statusBanner = "Neural error: \(err)"
                 } else if self.effectConfig.avatarEffect == .customCharacterMask,
                           !self.neuralSwapEngine.isReady,
-                          let current = self.statusBanner,
-                          current.contains("Loading") {
-                    self.statusBanner = self.neuralSwapEngine.loadStatusMessage
+                          (self.statusBanner == nil || self.statusBanner?.contains("Loading") == true || self.statusBanner?.contains("Starting") == true) {
+                    self.statusBanner = statusMsg
                 } else if self.effectConfig.avatarEffect == .customCharacterMask,
                           self.neuralSwapEngine.isReady,
                           let current = self.statusBanner,
-                          current.contains("Loading") {
-                    self.statusBanner = self.neuralSwapEngine.loadStatusMessage
+                          (current.contains("Loading") || current.contains("Starting")) {
+                    self.statusBanner = statusMsg
                 }
             }
         }

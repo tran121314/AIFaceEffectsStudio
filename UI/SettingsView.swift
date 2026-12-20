@@ -5,7 +5,7 @@ public struct SettingsView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var confirmWipe = false
     @State private var showModelImporter = false
-    @State private var computePref: NeuralComputePreference = .auto
+    @State private var computePref: NeuralComputePreference = .metalGPU
     @State private var compileStatus: String?
 
     public init(appState: StudioAppState) {
@@ -41,7 +41,12 @@ public struct SettingsView: View {
                 }
 
                 Section("Core ML Hardware Acceleration") {
-                    LabeledContent("Engine Status", value: appState.neuralSwapEngine.loadStatusMessage)
+                    LabeledContent("Engine Status", value: appState.neuralEngineStatus)
+                    if let gpenErr = appState.neuralSwapEngine.gpenLoadError {
+                        Text("GPEN-256 note: \(gpenErr)")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    }
 
                     Picker("Compute Backend", selection: $computePref) {
                         ForEach(NeuralComputePreference.allCases) { mode in
