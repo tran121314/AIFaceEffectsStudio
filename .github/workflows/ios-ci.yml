@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/CompiledModels
-          key: coreml-ane-inswapper-v2-${{ hashFiles('scripts/build_coreml_models.py') }}
+          key: coreml-ane-inswapper-v3-${{ hashFiles('scripts/build_coreml_models.py') }}
 
       - name: Set up Python 3.11 for CoreML Conversion (only on cache miss)
         if: steps.coreml-cache.outputs.cache-hit != 'true'

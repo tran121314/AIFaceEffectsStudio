@@ -216,10 +216,10 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         if cachedLatentMaskID == maskID, let existing = cachedLatentArray {
             latentMulti = existing
         } else {
-            guard let arr = try? MLMultiArray(shape: [1, 512], dataType: .float32) else { return nil }
-            let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+            // Native 4D (1, 512, 1, 1) BC11 layout for zero-reshape Apple Neural Engine execution
+            guard let arr = try? MLMultiArray(shape: [1, 512, 1, 1], dataType: .float32) else { return nil }
             for i in 0..<512 {
-                ptr[i] = latent512[i]
+                arr[[0, NSNumber(value: i), 0, 0]] = NSNumber(value: latent512[i])
             }
             cachedLatentArray = arr
             cachedLatentMaskID = maskID

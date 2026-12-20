@@ -50,14 +50,20 @@ struct AvatarMaskUniforms {
     float colorMatchStrength;
 };
 
-// 48-byte uniform block for 60 FPS Neural InSwapper-128 GPU Compositing + CAS Sharpening
+// 64-byte uniform block for 60 FPS Neural InSwapper-128 Bicubic + Live Polygon Hull + Hair Occlusion
 struct NeuralSwapUniforms {
     float4 affineRow0;        // patchUV.x = dot(affineRow0.xy, camUV) + affineRow0.z
     float4 affineRow1;        // patchUV.y = dot(affineRow1.xy, camUV) + affineRow1.z
+    float4 invAffineRow0;     // camUV.x   = dot(invAffineRow0.xy, patchUV) + invAffineRow0.z
+    float4 invAffineRow1;     // camUV.y   = dot(invAffineRow1.xy, patchUV) + invAffineRow1.z
     float opacity;
     float colorMatchStrength;
     float sharpness;
     float featherRadius;
+    int hasLiveHull;
+    int pad0;
+    int pad1;
+    int pad2;
 };
 
 vertex QuadVertexOut fullscreen_quad_vertex(
@@ -84,6 +90,59 @@ vertex QuadVertexOut fullscreen_quad_vertex(
 
 static inline float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// 16-tap Catmull-Rom Bicubic interpolation eliminating 128x128 bilinear pixel grid artifacts
+static inline float4 catmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return float4(
+        -0.5 * t3 + t2 - 0.5 * t,
+         1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+         0.5 * t3 - 0.5 * t2
+    );
+}
+
+static inline float3 sampleCatmullRom128(texture2d<float> tex, float2 uv) {
+    constexpr sampler sNearest(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    constexpr float2 texSize = float2(128.0, 128.0);
+    constexpr float2 invSize = float2(1.0 / 128.0, 1.0 / 128.0);
+    float2 pos = uv * texSize - 0.5;
+    float2 base = floor(pos);
+    float2 frac = pos - base;
+    float4 wx = catmullRomWeights(frac.x);
+    float4 wy = catmullRomWeights(frac.y);
+
+    float3 sum = float3(0.0);
+    for (int j = -1; j <= 2; ++j) {
+        float vCoord = (base.y + float(j) + 0.5) * invSize.y;
+        float3 rowSum =
+            tex.sample(sNearest, float2((base.x - 0.5) * invSize.x, vCoord)).rgb * wx.x +
+            tex.sample(sNearest, float2((base.x + 0.5) * invSize.x, vCoord)).rgb * wx.y +
+            tex.sample(sNearest, float2((base.x + 1.5) * invSize.x, vCoord)).rgb * wx.z +
+            tex.sample(sNearest, float2((base.x + 2.5) * invSize.x, vCoord)).rgb * wx.w;
+        sum += rowSum * wy[j + 1];
+    }
+    return clamp(sum, 0.0, 1.0);
+}
+
+// Exact 2D Signed Distance to 16-vertex live anatomical jawline + forehead polygon (negative inside)
+static inline float sdPolygon16(float2 p, constant float2* v) {
+    float d = dot(p - v[0], p - v[0]);
+    float s = 1.0;
+    for (int i = 0, j = 15; i < 16; j = i, ++i) {
+        float2 e = v[j] - v[i];
+        float2 w = p - v[i];
+        float denom = max(dot(e, e), 1e-6);
+        float2 b = w - e * clamp(dot(w, e) / denom, 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bool3 c = bool3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(!c)) {
+            s *= -1.0;
+        }
+    }
+    return s * sqrt(d);
 }
 
 fragment float4 postfx_stylize_fragment(
@@ -168,14 +227,12 @@ fragment float4 postfx_stylize_fragment(
     return float4(color, 1.0);
 }
 
-// Real-time 60 FPS Neural InSwapper-128 Compositor:
-// Reprojects the 128x128 neural generator output onto the live 60 FPS tracked 5-point Umeyama matrix,
-// applies Contrast-Adaptive Sharpening + Full-HD Skin Micro-Detail Injection, and feathers seamlessly.
 fragment float4 neural_swap_composite_fragment(
     QuadVertexOut in [[stage_in]],
     texture2d<float> neuralTex [[texture(0)]],
     texture2d<float> cameraTex [[texture(1)]],
-    constant NeuralSwapUniforms& u [[buffer(0)]]
+    constant NeuralSwapUniforms& u [[buffer(0)]],
+    constant float2* hullPoints [[buffer(1)]]
 ) {
     float2 camUV = clamp(in.uv, float2(0.0), float2(1.0));
     float2 patchUV = float2(
@@ -183,72 +240,88 @@ fragment float4 neural_swap_composite_fragment(
         dot(u.affineRow1.xy, camUV) + u.affineRow1.z
     );
 
-    if (patchUV.x < 0.03 || patchUV.x > 0.97 || patchUV.y < 0.03 || patchUV.y > 0.97) {
+    if (patchUV.x < 0.04 || patchUV.x > 0.96 || patchUV.y < 0.04 || patchUV.y > 0.96) {
         return float4(0.0);
     }
 
-    // Anatomical face oval inside canonical 128x128 InSwapper space
-    // (Eyes sit at y=0.404, x=0.362..0.637; Nose at 0.50,0.56; Mouth at y=0.721)
-    float2 ellip = (patchUV - float2(0.50, 0.555)) / float2(0.365, 0.395);
-    float radialDist = length(ellip);
-    float featherSpan = clamp(u.featherRadius * 1.6, 0.12, 0.42);
-    float ovalMask = 1.0 - smoothstep(1.0 - featherSpan, 1.0, radialDist);
+    // 1. Tight Anatomical Face Mask: uses live 16-point jawline + brow polygon so cheeks NEVER bulge outside real jaw!
+    float faceMask;
+    if (u.hasLiveHull != 0) {
+        float sd = sdPolygon16(patchUV, hullPoints);
+        float featherW = clamp(u.featherRadius * 0.55, 0.045, 0.14);
+        faceMask = smoothstep(0.0, featherW, -sd);
+    } else {
+        float2 ellip = (patchUV - float2(0.50, 0.56)) / float2(0.33, 0.37);
+        faceMask = 1.0 - smoothstep(0.74, 1.0, length(ellip));
+    }
 
     float borderDist = min(min(patchUV.x, 1.0 - patchUV.x), min(patchUV.y, 1.0 - patchUV.y));
-    float borderGuard = smoothstep(0.03, 0.13, borderDist);
-    float alpha = ovalMask * borderGuard * u.opacity;
-    if (alpha <= 0.002) {
+    faceMask *= smoothstep(0.04, 0.13, borderDist);
+    if (faceMask <= 0.002) {
         return float4(0.0);
     }
 
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    constexpr sampler sLinear(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
-    // 1. 5-Tap Contrast-Adaptive Unsharp Pass on 128x128 neural output
-    constexpr float step128 = 1.0 / 128.0;
-    float3 center = neuralTex.sample(s, patchUV).rgb;
-    float3 nN = neuralTex.sample(s, patchUV + float2(0.0, -step128)).rgb;
-    float3 nS = neuralTex.sample(s, patchUV + float2(0.0,  step128)).rgb;
-    float3 nE = neuralTex.sample(s, patchUV + float2( step128, 0.0)).rgb;
-    float3 nW = neuralTex.sample(s, patchUV + float2(-step128, 0.0)).rgb;
-    float3 neighAvg = (nN + nS + nE + nW) * 0.25;
-    float3 sharpened = clamp(center + (center - neighAvg) * u.sharpness, 0.0, 1.0);
+    // 2. Real-time Forehead Hair / Bangs Occlusion (XSeg-style dark hair preservation above eyebrows)
+    float3 liveExact = cameraTex.sample(sLinear, camUV).rgb;
+    float2 cheekL_UV = float2(
+        dot(u.invAffineRow0.xy, float2(0.36, 0.58)) + u.invAffineRow0.z,
+        dot(u.invAffineRow1.xy, float2(0.36, 0.58)) + u.invAffineRow1.z
+    );
+    float2 cheekR_UV = float2(
+        dot(u.invAffineRow0.xy, float2(0.64, 0.58)) + u.invAffineRow0.z,
+        dot(u.invAffineRow1.xy, float2(0.64, 0.58)) + u.invAffineRow1.z
+    );
+    float2 nose_UV = float2(
+        dot(u.invAffineRow0.xy, float2(0.50, 0.54)) + u.invAffineRow0.z,
+        dot(u.invAffineRow1.xy, float2(0.50, 0.54)) + u.invAffineRow1.z
+    );
+    float3 liveSkinRef = (
+        cameraTex.sample(sLinear, clamp(cheekL_UV, 0.01, 0.99)).rgb +
+        cameraTex.sample(sLinear, clamp(cheekR_UV, 0.01, 0.99)).rgb +
+        cameraTex.sample(sLinear, clamp(nose_UV,   0.01, 0.99)).rgb
+    ) / 3.0;
 
-    // 2. Inject subtle high-frequency full-HD skin micro-texture from 1080p live camera
-    float2 camTexel = 1.0 / float2(cameraTex.get_width(), cameraTex.get_height());
-    float3 liveExact = cameraTex.sample(s, camUV).rgb;
-    float3 liveBlurSmall = (
-        cameraTex.sample(s, camUV + float2(-camTexel.x * 2.0, 0.0)).rgb +
-        cameraTex.sample(s, camUV + float2( camTexel.x * 2.0, 0.0)).rgb +
-        cameraTex.sample(s, camUV + float2(0.0, -camTexel.y * 2.0)).rgb +
-        cameraTex.sample(s, camUV + float2(0.0,  camTexel.y * 2.0)).rgb
-    ) * 0.25;
-    float3 microPoreDetail = clamp(liveExact - liveBlurSmall, -0.06, 0.06) * 0.35;
-    float3 rgb = clamp(sharpened + microPoreDetail, 0.0, 1.0);
-
-    // 3. Subtle skin-tone / ambient lighting harmonization (stronger near outer boundary so seams vanish)
-    if (u.colorMatchStrength > 0.01) {
-        float3 neuralLow = (
-            center +
-            neuralTex.sample(s, clamp(patchUV + float2( 0.08,  0.08), 0.05, 0.95)).rgb +
-            neuralTex.sample(s, clamp(patchUV + float2(-0.08,  0.08), 0.05, 0.95)).rgb +
-            neuralTex.sample(s, clamp(patchUV + float2( 0.08, -0.08), 0.05, 0.95)).rgb +
-            neuralTex.sample(s, clamp(patchUV + float2(-0.08, -0.08), 0.05, 0.95)).rgb
-        ) * 0.2;
-
-        float3 liveLow = (
-            liveBlurSmall +
-            cameraTex.sample(s, clamp(camUV + camTexel * float2( 18.0,  18.0), 0.01, 0.99)).rgb +
-            cameraTex.sample(s, clamp(camUV + camTexel * float2(-18.0,  18.0), 0.01, 0.99)).rgb +
-            cameraTex.sample(s, clamp(camUV + camTexel * float2( 18.0, -18.0), 0.01, 0.99)).rgb +
-            cameraTex.sample(s, clamp(camUV + camTexel * float2(-18.0, -18.0), 0.01, 0.99)).rgb
-        ) * 0.2;
-
-        float3 toneRatio = clamp(liveLow / max(neuralLow, float3(0.08)), float3(0.70), float3(1.38));
-        float edgeHarmonize = mix(u.colorMatchStrength * 0.45, min(1.0, u.colorMatchStrength + 0.35), 1.0 - ovalMask);
-        rgb = mix(rgb, clamp(rgb * toneRatio, 0.0, 1.0), edgeHarmonize);
+    float foreheadBangsZone = smoothstep(0.38, 0.25, patchUV.y);
+    if (foreheadBangsZone > 0.01) {
+        float lumSkin = max(luminance(liveSkinRef), 0.14);
+        float lumHere = luminance(liveExact);
+        // Dark hair bangs have significantly lower luminance than the user's illuminated cheek skin
+        float notHair = smoothstep(lumSkin * 0.46, lumSkin * 0.72, lumHere);
+        faceMask *= mix(1.0, notHair, foreheadBangsZone);
+        if (faceMask <= 0.002) {
+            return float4(0.0);
+        }
     }
 
-    return float4(rgb, clamp(alpha, 0.0, 1.0));
+    // 3. Clean 16-Tap Catmull-Rom Bicubic Sampling + Edge-Only Luminance Crispness (ZERO sensor-noise dots!)
+    float3 bicubicRGB = sampleCatmullRom128(neuralTex, patchUV);
+    constexpr float step128 = 1.0 / 128.0;
+    float3 blurNeural = (
+        neuralTex.sample(sLinear, patchUV + float2(-step128, -step128)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2( step128, -step128)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2(-step128,  step128)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2( step128,  step128)).rgb
+    ) * 0.25;
+    float lumEdge = luminance(bicubicRGB) - luminance(blurNeural);
+    // Thresholded luminance detail: sharpens eyes/lashes/nostrils/lips while keeping skin 100% smooth & pore-noise-free
+    float edgeMask = smoothstep(0.012, 0.045, abs(lumEdge));
+    float3 rgb = clamp(bicubicRGB + lumEdge * edgeMask * u.sharpness, 0.0, 1.0);
+
+    // 4. Gentle Skin-Tone & Room Lighting Harmonization
+    if (u.colorMatchStrength > 0.01) {
+        float3 neuralSkinRef = (
+            neuralTex.sample(sLinear, float2(0.36, 0.58)).rgb +
+            neuralTex.sample(sLinear, float2(0.64, 0.58)).rgb +
+            neuralTex.sample(sLinear, float2(0.50, 0.54)).rgb
+        ) / 3.0;
+        float3 globalToneRatio = clamp(liveSkinRef / max(neuralSkinRef, float3(0.08)), float3(0.75), float3(1.32));
+        float harmonizeWeight = mix(u.colorMatchStrength * 0.40, min(0.95, u.colorMatchStrength + 0.35), 1.0 - faceMask);
+        rgb = mix(rgb, clamp(rgb * globalToneRatio, 0.0, 1.0), harmonizeWeight);
+    }
+
+    return float4(rgb, clamp(faceMask * u.opacity, 0.0, 1.0));
 }
 
 vertex AvatarVertexOut avatar_mask_vertex(

@@ -18,7 +18,17 @@ public final class StudioAppState: ObservableObject {
     }
     @Published public var customCharacterMasks: [CustomCharacterMask] = []
     @Published public var isRecordingLiveVideo: Bool = false
-    @Published public var statusBanner: String?
+    @Published public var statusBanner: String? {
+        didSet {
+            guard let msg = statusBanner else { return }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if self?.statusBanner == msg {
+                    self?.statusBanner = nil
+                }
+            }
+        }
+    }
     @Published public var storageUsageBytes: Int64 = 0
 
     public let renderBridge = RealtimeRenderBridge()

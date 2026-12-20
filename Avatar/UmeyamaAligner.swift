@@ -136,6 +136,68 @@ public struct UmeyamaAligner: Sendable {
         return nil
     }
 
+    /// Extracts a 16-vertex live anatomical jawline + forehead polygon mapped into canonical [0..1] InSwapper patchUV space.
+    /// Guarantees the swapped face clips tightly along the user's real live jaw contour and never bulges into the background.
+    public func extractLiveHull16InPatchUV(
+        from face: TrackedFace,
+        imageWidth: Int,
+        imageHeight: Int,
+        forwardMatrix128: AffineMatrix2x3
+    ) -> [SIMD2<Float>]? {
+        let lm = face.landmarks
+        guard lm.faceContour.count >= 5, lm.leftEye.count >= 3, lm.rightEye.count >= 3 else {
+            return nil
+        }
+        let w = Float(max(imageWidth, 1))
+        let h = Float(max(imageHeight, 1))
+        let imgScale = SIMD2<Float>(w, h)
+        let inv128: Float = 1.0 / 128.0
+
+        let cA = centroid(lm.leftEye)
+        let cB = centroid(lm.rightEye)
+        let rollAxis = SIMD2<Float>(cos(face.headPose.roll), sin(face.headPose.roll))
+        let eyeL = (simd_dot(cA, rollAxis) <= simd_dot(cB, rollAxis)) ? cA : cB
+        let eyeR = (simd_dot(cA, rollAxis) <= simd_dot(cB, rollAxis)) ? cB : cA
+        let eyeMid = (eyeL + eyeR) * 0.5
+        let interOcular = max(simd_length(eyeR - eyeL), 0.03)
+        let rightVec = (eyeR - eyeL) / interOcular
+        let downVec = SIMD2<Float>(-rightVec.y, rightVec.x)
+
+        var rawContour = lm.faceContour
+        if simd_dot(rawContour.first! - eyeMid, rightVec) > simd_dot(rawContour.last! - eyeMid, rightVec) {
+            rawContour.reverse()
+        }
+
+        // Resample 12 jawline points from left temple (0) -> chin (5..6) -> right temple (11)
+        var jaw12: [SIMD2<Float>] = []
+        jaw12.reserveCapacity(12)
+        for k in 0..<12 {
+            let t = Float(k) / 11.0 * Float(rawContour.count - 1)
+            let i0 = min(Int(t), rawContour.count - 1)
+            let i1 = min(i0 + 1, rawContour.count - 1)
+            let frac = t - Float(i0)
+            let ptNorm = rawContour[i0] + (rawContour[i1] - rawContour[i0]) * frac
+            jaw12.append(forwardMatrix128.apply(ptNorm * imgScale) * inv128)
+        }
+
+        // 4 forehead arc points from right temple over eyebrows back to left temple
+        let browPts = lm.leftEyebrow + lm.rightEyebrow
+        let templeLeft = rawContour.first!
+        let templeRight = rawContour.last!
+        let templeMid = (templeLeft + templeRight) * 0.5
+        let maxBrowLift = browPts.map { simd_dot(templeMid - $0, downVec) }.max() ?? (interOcular * 0.30)
+        let foreheadLift = max(interOcular * 0.68, maxBrowLift * 1.32)
+
+        var hull16 = jaw12
+        hull16.reserveCapacity(16)
+        for k in 1...4 {
+            let ang = Float.pi * (Float(k) / 5.0)
+            let ptNorm = templeMid + (templeRight - templeMid) * cos(ang) - downVec * (foreheadLift * sin(ang))
+            hull16.append(forwardMatrix128.apply(ptNorm * imgScale) * inv128)
+        }
+        return hull16.count == 16 ? hull16 : nil
+    }
+
     /// Closed-form proper 2D Umeyama Similarity Transform (`det > 0`, exact match with `skimage.transform.SimilarityTransform`).
     public func estimateSimilarity(source5: [SIMD2<Float>], targetSize: Int) -> AffineMatrix2x3 {
         guard source5.count == 5 else { return .identity }

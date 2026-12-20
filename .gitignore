@@ -11,3 +11,6 @@ DerivedData/
 .swiftpm/
 xcuserdata/
 *.xcuserstate
+
+__pycache__/
+*.pyc

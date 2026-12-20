@@ -32,14 +32,20 @@ private struct AvatarMaskUniformsGPU {
     var colorMatchStrength: Float
 }
 
-// Exact 48-byte layout matching Metal NeuralSwapUniforms
+// Exact 80-byte layout matching Metal NeuralSwapUniforms
 private struct NeuralSwapUniformsGPU {
     var affineRow0: SIMD4<Float>
     var affineRow1: SIMD4<Float>
+    var invAffineRow0: SIMD4<Float>
+    var invAffineRow1: SIMD4<Float>
     var opacity: Float
     var colorMatchStrength: Float
     var sharpness: Float
     var featherRadius: Float
+    var hasLiveHull: Int32
+    var pad0: Int32 = 0
+    var pad1: Int32 = 0
+    var pad2: Int32 = 0
 }
 
 /// Core 60 FPS Metal Rendering Engine supporting:
@@ -288,14 +294,32 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 cameraHeight: sourceTexture.height,
                 patchSize: 128.0
             )
+            // Inverse mapping: patchUV [0..1] -> camUV [0..1]
+            let invM = liveM128.inverted
+            let invW = 1.0 / Float(max(sourceTexture.width, 1))
+            let invH = 1.0 / Float(max(sourceTexture.height, 1))
+            let invRow0 = SIMD4<Float>(invM.m00 * 128.0 * invW, invM.m01 * 128.0 * invW, invM.tx * invW, 0)
+            let invRow1 = SIMD4<Float>(invM.m10 * 128.0 * invH, invM.m11 * 128.0 * invH, invM.ty * invH, 0)
+
+            let hull16Opt = umeyamaAligner.extractLiveHull16InPatchUV(
+                from: primaryFace,
+                imageWidth: sourceTexture.width,
+                imageHeight: sourceTexture.height,
+                forwardMatrix128: liveM128
+            )
+            let hullPoints: [SIMD2<Float>] = hull16Opt ?? Array(repeating: SIMD2<Float>(0.5, 0.5), count: 16)
+
             let custom = configuration.activeCustomMask
             var neuralUniforms = NeuralSwapUniformsGPU(
                 affineRow0: rows.0,
                 affineRow1: rows.1,
+                invAffineRow0: invRow0,
+                invAffineRow1: invRow1,
                 opacity: custom?.opacity ?? 1.0,
                 colorMatchStrength: custom?.colorMatchStrength ?? 0.45,
-                sharpness: 0.55,
-                featherRadius: custom?.featherRadius ?? 0.16
+                sharpness: 0.42,
+                featherRadius: custom?.featherRadius ?? 0.16,
+                hasLiveHull: hull16Opt != nil ? 1 : 0
             )
 
             encoder.setRenderPipelineState(neuralSwapPipeline)
@@ -303,6 +327,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             encoder.setFragmentTexture(neuralTex, index: 0)
             encoder.setFragmentTexture(sourceTexture, index: 1)
             encoder.setFragmentBytes(&neuralUniforms, length: MemoryLayout<NeuralSwapUniformsGPU>.stride, index: 0)
+            encoder.setFragmentBytes(hullPoints, length: MemoryLayout<SIMD2<Float>>.stride * 16, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
             return true
