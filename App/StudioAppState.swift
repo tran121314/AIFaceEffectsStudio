@@ -118,9 +118,15 @@ public final class StudioAppState: ObservableObject {
         let camManager = cameraCoordinator.cameraManager
         let tracker = trackingCoordinator
         let neural = neuralSwapEngine
+        let reportTrackMs: @Sendable (Double) -> Void = { [weak self] ms in
+            guard let owner = self else { return }
+            Task { @MainActor in
+                owner.telemetry.aiProcessingMs = ms
+            }
+        }
 
         cameraCoordinator.cameraManager.delegate = cameraCoordinator
-        cameraCoordinator.setRealtimeFrameHandler { [weak self] packet in
+        cameraCoordinator.setRealtimeFrameHandler { packet in
             bridge.updateCameraBuffer(packet.pixelBuffer)
             camManager.markFrameFinished()
 
@@ -140,9 +146,7 @@ public final class StudioAppState: ObservableObject {
                         bridge.updateNeuralPatch(patch)
                     }
                 } else {
-                    Task { @MainActor [weak self] in
-                        self?.telemetry.aiProcessingMs = trackMs
-                    }
+                    reportTrackMs(trackMs)
                 }
             }
         }

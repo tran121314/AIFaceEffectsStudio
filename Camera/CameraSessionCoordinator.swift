@@ -2,6 +2,23 @@ import Foundation
 import Combine
 import UIKit
 
+private final class RealtimeFrameCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (VideoFramePacket) -> Void)?
+
+    func set(_ newHandler: (@Sendable (VideoFramePacket) -> Void)?) {
+        lock.lock()
+        handler = newHandler
+        lock.unlock()
+    }
+
+    func get() -> (@Sendable (VideoFramePacket) -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler
+    }
+}
+
 /// High-level coordinator bridging CameraManager, device orientation updates,
 /// and downstream tracking/rendering consumers without blocking the main thread.
 @MainActor
@@ -17,15 +34,12 @@ public final class CameraSessionCoordinator: ObservableObject {
     public var onFrameReady: ((VideoFramePacket) -> Void)?
     public var onCameraSwitched: ((CameraPosition) -> Void)?
 
-    private let realtimeCallbackLock = NSLock()
-    private var realtimeFrameHandlerStorage: (@Sendable (VideoFramePacket) -> Void)?
+    nonisolated private let realtimeCallbackBox = RealtimeFrameCallbackBox()
     private var orientationObserver: NSObjectProtocol?
 
     /// Zero-MainActor real-time frame callback invoked directly on `sampleBufferQueue` for 60 FPS lock-free pipeline handoff.
     nonisolated public func setRealtimeFrameHandler(_ handler: (@Sendable (VideoFramePacket) -> Void)?) {
-        realtimeCallbackLock.lock()
-        realtimeFrameHandlerStorage = handler
-        realtimeCallbackLock.unlock()
+        realtimeCallbackBox.set(handler)
     }
 
     public init(cameraManager: CameraManager = CameraManager()) {
@@ -118,11 +132,7 @@ public final class CameraSessionCoordinator: ObservableObject {
 
 extension CameraSessionCoordinator: CameraManagerDelegate {
     nonisolated public func cameraManager(_ manager: CameraManager, didOutput packet: VideoFramePacket) {
-        realtimeCallbackLock.lock()
-        let directHandler = realtimeFrameHandlerStorage
-        realtimeCallbackLock.unlock()
-
-        if let directHandler {
+        if let directHandler = realtimeCallbackBox.get() {
             directHandler(packet)
             return
         }
