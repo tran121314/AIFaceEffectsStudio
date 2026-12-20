@@ -120,7 +120,7 @@ public struct UmeyamaAligner: Sendable {
             let noseNorm: SIMD2<Float>
             if let crestTip = lm.noseCrest.max(by: { simd_dot($0 - eyeMidNorm, downNorm) < simd_dot($1 - eyeMidNorm, downNorm) }) {
                 if !lm.nose.isEmpty {
-                    noseNorm = crestTip * 0.6 + centroid(lm.nose) * 0.4
+                    noseNorm = crestTip * 0.85 + centroid(lm.nose) * 0.15
                 } else {
                     noseNorm = crestTip
                 }

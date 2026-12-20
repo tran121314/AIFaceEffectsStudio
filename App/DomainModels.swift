@@ -318,6 +318,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
     public var sourceMouthOpenRatio: Float
     public var sourceLatent512: [Float]
     public var latentVersion: Int
+    public var sourceAngleCount: Int
     public var createdAt: Date
 
     public var hasNeuralEmbedding: Bool {
@@ -340,6 +341,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         sourceMouthOpenRatio: Float = 0.0,
         sourceLatent512: [Float] = [],
         latentVersion: Int = CustomCharacterMask.currentLatentVersion,
+        sourceAngleCount: Int = 1,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -357,6 +359,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         self.sourceMouthOpenRatio = sourceMouthOpenRatio
         self.sourceLatent512 = sourceLatent512
         self.latentVersion = latentVersion
+        self.sourceAngleCount = max(1, sourceAngleCount)
         self.createdAt = createdAt
     }
 
@@ -364,7 +367,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         case id, name, imageFileName, anchorCenter, scale, verticalOffset
         case opacity, featherRadius, colorMatchStrength, enableExpressionWarp
         case hasCanonicalLandmarks, sourceCanonicalUVs, sourceMouthOpenRatio
-        case sourceLatent512, latentVersion, createdAt
+        case sourceLatent512, latentVersion, sourceAngleCount, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -384,6 +387,7 @@ public struct CustomCharacterMask: Identifiable, Codable, Equatable, Sendable {
         sourceMouthOpenRatio = (try? c.decode(Float.self, forKey: .sourceMouthOpenRatio)) ?? 0.0
         sourceLatent512 = (try? c.decode([Float].self, forKey: .sourceLatent512)) ?? []
         latentVersion = (try? c.decode(Int.self, forKey: .latentVersion)) ?? 1
+        sourceAngleCount = max(1, (try? c.decode(Int.self, forKey: .sourceAngleCount)) ?? 1)
         createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
     }
 }
@@ -400,6 +404,8 @@ public struct StudioEffectConfiguration: Equatable, Sendable {
     public var cleanPreview: Bool
     public var trackingSensitivity: Float
     public var activeCustomMask: CustomCharacterMask?
+    public var enhancerEnabledLive: Bool
+    public var enhancerBlend: Float
 
     public static let `default` = StudioEffectConfiguration(
         avatarEffect: .cyberpunkMask,
@@ -412,7 +418,9 @@ public struct StudioEffectConfiguration: Equatable, Sendable {
         splitPosition: 0.5,
         cleanPreview: false,
         trackingSensitivity: 0.75,
-        activeCustomMask: nil
+        activeCustomMask: nil,
+        enhancerEnabledLive: true,
+        enhancerBlend: 0.72
     )
 }
 

@@ -18,6 +18,7 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
     public let liveFace: TrackedFace?
     public let matrix256: AffineMatrix2x3
     public let captureTimestamp: TimeInterval
+    public let wasEnhancedByGPEN: Bool
 
     public init(
         width: Int = 256,
@@ -28,7 +29,8 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
         sourcePixelBuffer: CVPixelBuffer? = nil,
         liveFace: TrackedFace? = nil,
         matrix256: AffineMatrix2x3 = .identity,
-        captureTimestamp: TimeInterval = 0
+        captureTimestamp: TimeInterval = 0,
+        wasEnhancedByGPEN: Bool = false
     ) {
         self.width = width
         self.height = height
@@ -39,6 +41,7 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
         self.liveFace = liveFace
         self.matrix256 = matrix256
         self.captureTimestamp = captureTimestamp
+        self.wasEnhancedByGPEN = wasEnhancedByGPEN
     }
 }
 
@@ -65,10 +68,12 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private var arcFaceModel: MLModel?
     private var conditionerModel: MLModel?
     private var hyperSwapModel: MLModel?
+    private var gpenModel: MLModel?
     private var isLoadingArcFace: Bool = false
     private var isLoadingHyperSwap: Bool = false
     private var isBusy: Bool = false
     private var reusableCrop256: CVPixelBuffer?
+    private var reusableGpenInput: MLMultiArray?
 
     private var cachedMaskID: UUID?
     private var cachedZ0: MLMultiArray?
@@ -78,11 +83,14 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public var gpuWarpCropper: (@Sendable (CVPixelBuffer, AffineMatrix2x3, CVPixelBuffer) -> Bool)?
 
     public var computePreference: NeuralComputePreference = .neuralEngine
+    public var enhancerEnabledLive: Bool = true
+    public var enhancerBlend: Float = 0.72
     public var preferMetalGPU: Bool {
         get { computePreference == .metalGPU }
         set { computePreference = newValue ? .metalGPU : .neuralEngine }
     }
     public private(set) var isArcFaceReady: Bool = false
+    public private(set) var isGPENReady: Bool = false
     public private(set) var isReady: Bool = false
     public private(set) var loadStatusMessage: String = "Loading CoreML models..."
     public private(set) var lastInferenceError: String?
@@ -90,6 +98,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public init(modelManager: ModelManager = .shared) {
         self.modelManager = modelManager
         self.reusableCrop256 = Self.makeIOSurfaceBGRA256()
+        self.reusableGpenInput = try? MLMultiArray(shape: [1, 3, 256, 256], dataType: .float32)
         loadModelsAsync()
     }
 
@@ -134,9 +143,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         lock.lock()
         isReady = false
         isArcFaceReady = false
+        isGPENReady = false
         arcFaceModel = nil
         conditionerModel = nil
         hyperSwapModel = nil
+        gpenModel = nil
         cachedMaskID = nil
         cachedZ0 = nil
         cachedStyleVec = nil
@@ -258,11 +269,25 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         do {
             let loadedCond = try MLModel(contentsOf: condURL, configuration: makeArcFaceConfiguration())
             let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
+            var loadedGPEN: MLModel?
+            if let gpenURL = modelManager.resolveCompiledModelURL(resourceName: "GPEN256") {
+                loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: makeHyperSwapConfiguration())
+                if loadedGPEN == nil {
+                    let fb = MLModelConfiguration()
+                    fb.computeUnits = .all
+                    fb.allowLowPrecisionAccumulationOnGPU = true
+                    loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: fb)
+                }
+            }
             lock.lock()
             self.conditionerModel = loadedCond
             self.hyperSwapModel = loadedSwap
+            self.gpenModel = loadedGPEN
+            self.isGPENReady = (loadedGPEN != nil)
             self.isReady = true
-            self.loadStatusMessage = "HyperSwap-256 \(modeLabel) Ready"
+            self.loadStatusMessage = loadedGPEN != nil
+                ? "HyperSwap-1C + GPEN-256 \(modeLabel) Ready"
+                : "HyperSwap-1C \(modeLabel) Ready"
             self.lastInferenceError = nil
             lock.unlock()
             return true
@@ -273,18 +298,27 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             do {
                 let loadedCond = try MLModel(contentsOf: condURL, configuration: fallbackConfig)
                 let loadedSwap = try MLModel(contentsOf: swapURL, configuration: fallbackConfig)
+                var loadedGPEN: MLModel?
+                if let gpenURL = modelManager.resolveCompiledModelURL(resourceName: "GPEN256") {
+                    loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: fallbackConfig)
+                }
                 lock.lock()
                 self.conditionerModel = loadedCond
                 self.hyperSwapModel = loadedSwap
+                self.gpenModel = loadedGPEN
+                self.isGPENReady = (loadedGPEN != nil)
                 self.isReady = true
-                self.loadStatusMessage = "HyperSwap-256 Fallback Ready"
+                self.loadStatusMessage = loadedGPEN != nil
+                    ? "HyperSwap-1C + GPEN-256 Fallback Ready"
+                    : "HyperSwap-1C Fallback Ready"
                 self.lastInferenceError = nil
                 lock.unlock()
                 return true
             } catch {
                 lock.lock()
                 self.isReady = false
-                self.loadStatusMessage = "HyperSwap-256 load error: \(error.localizedDescription)"
+                self.isGPENReady = false
+                self.loadStatusMessage = "HyperSwap-1C load error: \(error.localizedDescription)"
                 self.lastInferenceError = error.localizedDescription
                 lock.unlock()
                 return false
@@ -332,6 +366,35 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         }
     }
 
+    /// Computes an L2-normalized running average embedding (matches FaceFusion `get_average_face`).
+    public static func mergeAveragedLatent(existing: [Float], existingCount: Int, adding newLatent: [Float]) -> [Float] {
+        guard existing.count == 512, newLatent.count == 512, existingCount >= 1 else {
+            return newLatent
+        }
+        let wPrev = Float(existingCount)
+        let wTotal = wPrev + 1.0
+        var sum = [Float](repeating: 0, count: 512)
+        var normSq: Float = 0
+        for i in 0..<512 {
+            let v = (existing[i] * wPrev + newLatent[i]) / wTotal
+            sum[i] = v
+            normSq += v * v
+        }
+        let invNorm = 1.0 / max(sqrt(normSq), 1e-6)
+        for i in 0..<512 { sum[i] *= invNorm }
+        return sum
+    }
+
+    public func invalidateConditionerCache(for maskID: UUID) {
+        lock.lock()
+        if cachedMaskID == maskID {
+            cachedMaskID = nil
+            cachedZ0 = nil
+            cachedStyleVec = nil
+        }
+        lock.unlock()
+    }
+
     /// Pre-warms `HyperConditioner` (`z0` + `styleVec`) once when a character is selected so frame 1 has zero stall.
     /// Waits safely on `inferenceQueue` for startup model loading to finish without raising a false error banner.
     public func prewarmConditioner(for mask: CustomCharacterMask) {
@@ -370,6 +433,8 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         }
         let m256 = aligner.estimateSimilarity(source5: kps5, targetSize: Self.patchSize)
         let colorStrength = mask.colorMatchStrength
+        let useGPEN = enhancerEnabledLive
+        let gpenBlendValue = enhancerBlend
         let gpuCropper = gpuWarpCropper
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -406,11 +471,13 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 self.lock.unlock()
             }
 
-            guard let rgba = self.runHyperSwapLocked(
+            guard let result = self.runHyperSwapLocked(
                 crop256: existing,
                 maskID: mask.id,
                 latent512: mask.sourceLatent512,
-                colorMatchStrength: colorStrength
+                colorMatchStrength: colorStrength,
+                enableEnhancer: useGPEN,
+                enhancerBlend: gpenBlendValue
             ) else {
                 return
             }
@@ -418,38 +485,41 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             completion(NeuralSwappedPatch(
                 width: Self.patchSize,
                 height: Self.patchSize,
-                rgbaBytes: rgba,
+                rgbaBytes: result.rgba,
                 inferenceTimeMs: elapsedMs,
                 maskID: mask.id,
                 sourcePixelBuffer: nil,
                 liveFace: nil,
                 matrix256: m256,
-                captureTimestamp: liveFace.timestamp
+                captureTimestamp: liveFace.timestamp,
+                wasEnhancedByGPEN: result.enhanced
             ))
         }
     }
 
-    /// Synchronous 256x256 swap for offline Photo Mode & Video Mode frame-accurate export.
+    /// Synchronous 256x256 swap + GPEN-BFR-256 enhancement for offline Photo Mode & Video Mode HD export.
     public func swapFaceSync(
         cgImage: CGImage,
         face: TrackedFace,
         mask: CustomCharacterMask
-    ) -> (rgba256: [UInt8], matrix256: AffineMatrix2x3)? {
+    ) -> (rgba256: [UInt8], matrix256: AffineMatrix2x3, enhanced: Bool)? {
         guard mask.hasNeuralEmbedding, ensureHyperSwapLoadedSync() else { return nil }
         guard let kps5 = aligner.extractFiveKeypoints(from: face, imageWidth: cgImage.width, imageHeight: cgImage.height) else {
             return nil
         }
         let m256 = aligner.estimateSimilarity(source5: kps5, targetSize: Self.patchSize)
         guard let crop256 = aligner.warpCropCGImageToPixelBuffer(cgImage: cgImage, forwardMatrix: m256, outputSize: Self.patchSize),
-              let rgba = runHyperSwapLocked(
+              let result = runHyperSwapLocked(
                   crop256: crop256,
                   maskID: mask.id,
                   latent512: mask.sourceLatent512,
-                  colorMatchStrength: mask.colorMatchStrength
+                  colorMatchStrength: mask.colorMatchStrength,
+                  enableEnhancer: true,
+                  enhancerBlend: max(0.65, enhancerBlend)
               ) else {
             return nil
         }
-        return (rgba, m256)
+        return (result.rgba, m256, result.enhanced)
     }
 
     private func prepareConditionedTensors(maskID: UUID, latent512: [Float]) -> (MLMultiArray, MLMultiArray)? {
@@ -508,13 +578,16 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         crop256: CVPixelBuffer,
         maskID: UUID,
         latent512: [Float],
-        colorMatchStrength: Float
-    ) -> [UInt8]? {
+        colorMatchStrength: Float,
+        enableEnhancer: Bool,
+        enhancerBlend: Float
+    ) -> (rgba: [UInt8], enhanced: Bool)? {
         guard let (z0, styleVec) = prepareConditionedTensors(maskID: maskID, latent512: latent512) else {
             return nil
         }
         lock.lock()
         let model = hyperSwapModel
+        let activeGPEN = gpenModel
         lock.unlock()
         guard let model else {
             lastInferenceError = "HyperSwap256 model not loaded."
@@ -533,15 +606,89 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 return nil
             }
             lastInferenceError = nil
-            return convertNCHW4ToHarmonizedRGBA8(
+
+            var enhancedMulti: MLMultiArray?
+            let blendClamped = min(max(enhancerBlend, 0.0), 1.0)
+            if enableEnhancer, blendClamped > 0.02, let activeGPEN {
+                enhancedMulti = runGPEN256(model: activeGPEN, swappedRGBA: outMulti)
+            }
+
+            guard let rgba = convertNCHW4ToHarmonizedRGBA8(
                 outMulti,
+                enhancedRGB: enhancedMulti,
+                enhancerBlend: blendClamped,
                 targetCropBGRA: crop256,
                 colorMatchStrength: colorMatchStrength
-            )
+            ) else {
+                return nil
+            }
+            return (rgba, enhancedMulti != nil)
         } catch {
             lastInferenceError = error.localizedDescription
             return nil
         }
+    }
+
+    private func runGPEN256(model: MLModel, swappedRGBA: MLMultiArray) -> MLMultiArray? {
+        let h = Self.patchSize
+        let w = Self.patchSize
+        let plane = h * w
+        guard swappedRGBA.count >= 4 * plane else { return nil }
+        let inputArr: MLMultiArray
+        if let cached = reusableGpenInput {
+            inputArr = cached
+        } else if let created = try? MLMultiArray(shape: [1, 3, 256, 256], dataType: .float32) {
+            reusableGpenInput = created
+            inputArr = created
+        } else {
+            return nil
+        }
+
+        let sStrides = swappedRGBA.strides.map { $0.intValue }
+        let scS = sStrides.count >= 4 ? sStrides[1] : plane
+        let syS = sStrides.count >= 4 ? sStrides[2] : w
+        let sxS = sStrides.count >= 4 ? sStrides[3] : 1
+
+        let dPtr = inputArr.dataPointer.assumingMemoryBound(to: Float.self)
+        if swappedRGBA.dataType == .float16 {
+            let sBase = swappedRGBA.dataPointer.assumingMemoryBound(to: Float16.self)
+            for c in 0..<3 {
+                let sPlane = sBase + c * scS
+                let dPlane = dPtr + c * plane
+                for y in 0..<h {
+                    let sRow = y * syS
+                    let dRow = y * w
+                    for x in 0..<w {
+                        dPlane[dRow + x] = Float(sPlane[sRow + x * sxS]) * 2.0 - 1.0
+                    }
+                }
+            }
+        } else if swappedRGBA.dataType == .float32 {
+            let sBase = swappedRGBA.dataPointer.assumingMemoryBound(to: Float.self)
+            for c in 0..<3 {
+                let sPlane = sBase + c * scS
+                let dPlane = dPtr + c * plane
+                for y in 0..<h {
+                    let sRow = y * syS
+                    let dRow = y * w
+                    for x in 0..<w {
+                        dPlane[dRow + x] = sPlane[sRow + x * sxS] * 2.0 - 1.0
+                    }
+                }
+            }
+        } else {
+            return nil
+        }
+
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+            "swappedFace": MLFeatureValue(multiArray: inputArr)
+        ]),
+              let out = try? model.prediction(from: provider),
+              let enh = out.featureValue(for: "enhancedFace")?.multiArrayValue,
+              enh.count >= 3 * plane else {
+            return nil
+        }
+        return enh
     }
 
     private func readFloats(from array: MLMultiArray, count: Int) -> [Float] {
@@ -558,10 +705,13 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         return result
     }
 
-    /// Fuses Masked Reinhard statistical skin-tone & lighting match (`neuralMask > 0.62`)
-    /// with NCHW `[1, 4, 256, 256]` -> RGBA8 packing (<0.08ms).
+    /// Fuses inner-face feathered GPEN-BFR-256 enhancement (`smoothstep(0.35, 0.85, neuralMask)`)
+    /// with Masked Reinhard statistical skin-tone & lighting match (`neuralMask > 0.62`)
+    /// and NCHW `[1, 4, 256, 256]` -> RGBA8 packing (<0.12ms).
     private func convertNCHW4ToHarmonizedRGBA8(
         _ array: MLMultiArray,
+        enhancedRGB: MLMultiArray?,
+        enhancerBlend: Float,
         targetCropBGRA: CVPixelBuffer,
         colorMatchStrength: Float
     ) -> [UInt8]? {
@@ -575,9 +725,34 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         let yStride = strides.count >= 4 ? strides[2] : w
         let xStride = strides.count >= 4 ? strides[3] : 1
 
+        let enhStrides = enhancedRGB?.strides.map { $0.intValue } ?? []
+        let ecS = enhStrides.count >= 4 ? enhStrides[1] : pixelCount
+        let eyS = enhStrides.count >= 4 ? enhStrides[2] : w
+        let exS = enhStrides.count >= 4 ? enhStrides[3] : 1
+        let useEnh = (enhancedRGB != nil && enhancerBlend > 0.02)
+
+        @inline(__always)
+        func innerFaceEnhWeight(_ m: Float) -> Float {
+            // Smoothstep(0.35, 0.85, m) keeps GPEN inside the face so zero dark cheek seam appears
+            let t = min(max((m - 0.35) / 0.50, 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t) * enhancerBlend
+        }
+
         let strength = min(max(colorMatchStrength, 0.0), 1.0) * 0.65
         var gainR: Float = 1.0, gainG: Float = 1.0, gainB: Float = 1.0
         var biasR: Float = 0.0, biasG: Float = 0.0, biasB: Float = 0.0
+
+        @inline(__always)
+        func readEnh(_ c: Int, _ y: Int, _ x: Int) -> Float {
+            guard let enh = enhancedRGB else { return 0 }
+            let idx = c * ecS + y * eyS + x * exS
+            if enh.dataType == .float32 {
+                return enh.dataPointer.assumingMemoryBound(to: Float.self)[idx]
+            } else if enh.dataType == .float16 {
+                return Float(enh.dataPointer.assumingMemoryBound(to: Float16.self)[idx])
+            }
+            return enh[idx].floatValue
+        }
 
         if strength > 0.02 {
             CVPixelBufferLockBaseAddress(targetCropBGRA, .readOnly)
@@ -599,8 +774,15 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                         let tRow = bgraBase + y * bgraBPR
                         for x in stride(from: 48, to: 208, by: 3) {
                             let idx = mRow + x * xStride
-                            if mP[idx] > 0.62 {
-                                let sr = rP[idx], sg = gP[idx], sb = bP[idx]
+                            let mv = mP[idx]
+                            if mv > 0.62 {
+                                var sr = rP[idx], sg = gP[idx], sb = bP[idx]
+                                if useEnh {
+                                    let ew = innerFaceEnhWeight(mv)
+                                    sr = sr * (1.0 - ew) + readEnh(0, y, x) * ew
+                                    sg = sg * (1.0 - ew) + readEnh(1, y, x) * ew
+                                    sb = sb * (1.0 - ew) + readEnh(2, y, x) * ew
+                                }
                                 let px = tRow + x * 4
                                 let tr = Float(px[2]) * inv255, tg = Float(px[1]) * inv255, tb = Float(px[0]) * inv255
                                 sSumR += sr; sSumG += sg; sSumB += sb
@@ -619,8 +801,15 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                         let tRow = bgraBase + y * bgraBPR
                         for x in stride(from: 48, to: 208, by: 3) {
                             let idx = mRow + x * xStride
-                            if Float(mP[idx]) > 0.62 {
-                                let sr = Float(rP[idx]), sg = Float(gP[idx]), sb = Float(bP[idx])
+                            let mv = Float(mP[idx])
+                            if mv > 0.62 {
+                                var sr = Float(rP[idx]), sg = Float(gP[idx]), sb = Float(bP[idx])
+                                if useEnh {
+                                    let ew = innerFaceEnhWeight(mv)
+                                    sr = sr * (1.0 - ew) + readEnh(0, y, x) * ew
+                                    sg = sg * (1.0 - ew) + readEnh(1, y, x) * ew
+                                    sb = sb * (1.0 - ew) + readEnh(2, y, x) * ew
+                                }
                                 let px = tRow + x * 4
                                 let tr = Float(px[2]) * inv255, tg = Float(px[1]) * inv255, tb = Float(px[0]) * inv255
                                 sSumR += sr; sSumG += sg; sSumB += sb
@@ -677,10 +866,20 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                     for x in 0..<w {
                         let idx = rowOff + x * xStride
                         let o = outRow + x * 4
-                        dst[o]     = UInt8(clamping: Int(Float(rPlane[idx]) * gR255 + bR255))
-                        dst[o + 1] = UInt8(clamping: Int(Float(gPlane[idx]) * gG255 + bG255))
-                        dst[o + 2] = UInt8(clamping: Int(Float(bPlane[idx]) * gB255 + bB255))
-                        dst[o + 3] = UInt8(clamping: Int(Float(aPlane[idx]) * 255.0 + 0.5))
+                        let mv = Float(aPlane[idx])
+                        var r = Float(rPlane[idx])
+                        var g = Float(gPlane[idx])
+                        var b = Float(bPlane[idx])
+                        if useEnh && mv > 0.35 {
+                            let ew = innerFaceEnhWeight(mv)
+                            r = r * (1.0 - ew) + readEnh(0, y, x) * ew
+                            g = g * (1.0 - ew) + readEnh(1, y, x) * ew
+                            b = b * (1.0 - ew) + readEnh(2, y, x) * ew
+                        }
+                        dst[o]     = UInt8(clamping: Int(r * gR255 + bR255))
+                        dst[o + 1] = UInt8(clamping: Int(g * gG255 + bG255))
+                        dst[o + 2] = UInt8(clamping: Int(b * gB255 + bB255))
+                        dst[o + 3] = UInt8(clamping: Int(mv * 255.0 + 0.5))
                     }
                 }
             }
@@ -699,10 +898,20 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                     for x in 0..<w {
                         let idx = rowOff + x * xStride
                         let o = outRow + x * 4
-                        dst[o]     = UInt8(clamping: Int(rPlane[idx] * gR255 + bR255))
-                        dst[o + 1] = UInt8(clamping: Int(gPlane[idx] * gG255 + bG255))
-                        dst[o + 2] = UInt8(clamping: Int(bPlane[idx] * gB255 + bB255))
-                        dst[o + 3] = UInt8(clamping: Int(aPlane[idx] * 255.0 + 0.5))
+                        let mv = aPlane[idx]
+                        var r = rPlane[idx]
+                        var g = gPlane[idx]
+                        var b = bPlane[idx]
+                        if useEnh && mv > 0.35 {
+                            let ew = innerFaceEnhWeight(mv)
+                            r = r * (1.0 - ew) + readEnh(0, y, x) * ew
+                            g = g * (1.0 - ew) + readEnh(1, y, x) * ew
+                            b = b * (1.0 - ew) + readEnh(2, y, x) * ew
+                        }
+                        dst[o]     = UInt8(clamping: Int(r * gR255 + bR255))
+                        dst[o + 1] = UInt8(clamping: Int(g * gG255 + bG255))
+                        dst[o + 2] = UInt8(clamping: Int(b * gB255 + bB255))
+                        dst[o + 3] = UInt8(clamping: Int(mv * 255.0 + 0.5))
                     }
                 }
             }

@@ -4,6 +4,7 @@ import PhotosUI
 public struct AvatarStudioView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var selectedCharacterItem: PhotosPickerItem?
+    @State private var addAnglePickerItem: PhotosPickerItem?
     @State private var customCharacterName: String = ""
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 12)]
@@ -41,7 +42,9 @@ public struct AvatarStudioView: View {
                                                 .font(.caption.bold())
                                                 .foregroundColor(.white)
                                                 .lineLimit(1)
-                                            Text(mask.hasNeuralEmbedding ? "HyperSwap AI" : (mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker"))
+                                            Text(mask.hasNeuralEmbedding
+                                                 ? (mask.sourceAngleCount > 1 ? "1C • \(mask.sourceAngleCount) Angles" : "HyperSwap 1C")
+                                                 : (mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker"))
                                                 .font(.caption2.bold())
                                                 .foregroundColor(mask.hasNeuralEmbedding ? .cyan : (mask.hasCanonicalLandmarks ? .green : .orange))
                                         }
@@ -136,15 +139,32 @@ public struct AvatarStudioView: View {
                     }
                 }
             }
+            .onChange(of: addAnglePickerItem) { item in
+                guard let item, let active = appState.effectConfig.activeCustomMask else { return }
+                appState.statusBanner = "Loading extra angle..."
+                Task { @MainActor in
+                    defer { addAnglePickerItem = nil }
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self),
+                              let uiImage = UIImage(data: data) else {
+                            appState.statusBanner = "Could not decode selected angle image."
+                            return
+                        }
+                        appState.addAngleToCustomCharacter(active, image: uiImage)
+                    } catch {
+                        appState.statusBanner = "Angle picker failed: \(error.localizedDescription)"
+                    }
+                }
+            }
         }
     }
 
     private var customCharacterImporterCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("90-Point Delaunay Face Morph & Relighting", systemImage: "person.crop.artframe")
+            Label("HyperSwap-1C + GPEN-BFR-256 Neural Engine", systemImage: "sparkles.rectangle.stack.fill")
                 .font(.headline)
                 .foregroundColor(.cyan)
-            Text("Import any face or character photo. Vision extracts 90 anatomical landmarks (eyes, eyebrows, nose, lips, jawline, forehead), removes the background, warps 154 triangles to your live expressions, and fuses skin tone & room lighting.")
+            Text("Import any face photo to run 100% offline on Apple Neural Engine. Add 2-3 angles of the same face to average ArcFace 512-D embeddings for maximum likeness, enhanced with pure-4D GPEN-BFR-256 pore & eye restoration.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -169,6 +189,28 @@ public struct AvatarStudioView: View {
 
     private var customMaskTuningControls: some View {
         VStack(spacing: 10) {
+            if let active = appState.effectConfig.activeCustomMask {
+                HStack {
+                    Text("Angles fused: \(active.sourceAngleCount)")
+                        .font(.caption.bold())
+                        .foregroundColor(.cyan)
+                    Spacer()
+                    PhotosPicker(selection: $addAnglePickerItem, matching: .images) {
+                        Label("Add Angle", systemImage: "person.badge.plus")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.cyan.opacity(0.22), in: Capsule())
+                            .foregroundColor(.cyan)
+                    }
+                }
+            }
+            Toggle("Live GPEN-256 HD Enhancer", isOn: $appState.effectConfig.enhancerEnabledLive)
+                .font(.caption)
+            HStack {
+                Text("GPEN Enhancer Blend (\(Int(appState.effectConfig.enhancerBlend * 100))%)").font(.caption)
+                Slider(value: $appState.effectConfig.enhancerBlend, in: 0.0...1.0)
+            }
             HStack {
                 Text("Skin & Light Match").font(.caption)
                 Slider(

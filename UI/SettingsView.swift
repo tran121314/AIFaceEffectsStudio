@@ -53,6 +53,12 @@ public struct SettingsView: View {
                         appState.neuralSwapEngine.reloadModels()
                     }
 
+                    Toggle("Live GPEN-256 Face Enhancer", isOn: $appState.effectConfig.enhancerEnabledLive)
+                    VStack(alignment: .leading) {
+                        Text("GPEN-256 Restore Blend: \(Int(appState.effectConfig.enhancerBlend * 100))%")
+                        Slider(value: $appState.effectConfig.enhancerBlend, in: 0.0...1.0)
+                    }
+
                     Button {
                         showModelImporter = true
                     } label: {

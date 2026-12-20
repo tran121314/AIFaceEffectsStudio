@@ -78,6 +78,8 @@ public final class StudioAppState: ObservableObject {
     }
 
     private func syncConfigToBridge() {
+        neuralSwapEngine.enhancerEnabledLive = effectConfig.enhancerEnabledLive
+        neuralSwapEngine.enhancerBlend = effectConfig.enhancerBlend
         var customCG: CGImage?
         if effectConfig.avatarEffect == .customCharacterMask, let mask = effectConfig.activeCustomMask {
             customCG = customMaskImporter.loadMaskCGImage(for: mask)
@@ -256,7 +258,7 @@ public final class StudioAppState: ObservableObject {
                         self.effectConfig.avatarEffect = .customCharacterMask
                     }
                     self.statusBanner = neural.isReady
-                        ? "HyperSwap-256 HD AI Active: '\(updated.name)'"
+                        ? (neural.isGPENReady ? "HyperSwap-1C + GPEN-256 HD Active: '\(updated.name)'" : "HyperSwap-1C Active: '\(updated.name)'")
                         : "Identity ready • \(neural.loadStatusMessage)"
                 }
             } catch {
@@ -277,7 +279,7 @@ public final class StudioAppState: ObservableObject {
         if mask.hasNeuralEmbedding {
             neuralSwapEngine.prewarmConditioner(for: mask)
             statusBanner = neuralSwapEngine.isReady
-                ? "HyperSwap-256 HD AI: '\(mask.name)'"
+                ? (neuralSwapEngine.isGPENReady ? "HyperSwap-1C + GPEN-256 HD: '\(mask.name)'" : "HyperSwap-1C Active: '\(mask.name)'")
                 : "Selected '\(mask.name)' • \(neuralSwapEngine.loadStatusMessage)"
         } else {
             let importer = customMaskImporter
@@ -296,12 +298,64 @@ public final class StudioAppState: ObservableObject {
                             self.effectConfig.activeCustomMask = upgraded
                         }
                         self.statusBanner = neural.isReady
-                            ? "HyperSwap-256 HD AI: '\(upgraded.name)'"
+                            ? (neural.isGPENReady ? "HyperSwap-1C + GPEN-256 HD: '\(upgraded.name)'" : "HyperSwap-1C Active: '\(upgraded.name)'")
                             : "Identity ready • \(neural.loadStatusMessage)"
                     } else {
                         self.statusBanner = "Could not detect face for AI swap."
                     }
                 }
+            }
+        }
+    }
+
+    /// Fuses an additional photo/angle into an existing character's ArcFace 512-D embedding (FaceFusion `get_average_face`).
+    public func addAngleToCustomCharacter(_ mask: CustomCharacterMask, image: UIImage) {
+        statusBanner = "Fusing new angle into '\(mask.name)'..."
+        let importer = customMaskImporter
+        let neural = neuralSwapEngine
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let upright = image.normalizedUpImage(maxDimension: 1800)
+            guard let cg = upright.cgImage else {
+                await MainActor.run { [weak self] in
+                    self?.statusBanner = "Could not decode image."
+                }
+                return
+            }
+            let tracker = VisionFaceTracker()
+            let faces = tracker.detect(in: cg, orientation: .up)
+            guard let best = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }),
+                  let newLatent = neural.extractSourceLatent(cgImage: cg, face: best) else {
+                await MainActor.run { [weak self] in
+                    self?.statusBanner = "No face detected in additional angle."
+                }
+                return
+            }
+            _ = importer
+            let merged = mask.hasNeuralEmbedding
+                ? NeuralFaceSwapEngine.mergeAveragedLatent(
+                    existing: mask.sourceLatent512,
+                    existingCount: mask.sourceAngleCount,
+                    adding: newLatent
+                )
+                : newLatent
+            var updated = mask
+            updated.sourceLatent512 = merged
+            updated.latentVersion = CustomCharacterMask.currentLatentVersion
+            updated.sourceAngleCount = mask.hasNeuralEmbedding ? (mask.sourceAngleCount + 1) : 1
+
+            neural.invalidateConditionerCache(for: updated.id)
+            neural.prewarmConditioner(for: updated)
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let idx = self.customCharacterMasks.firstIndex(where: { $0.id == updated.id }) {
+                    self.customCharacterMasks[idx] = updated
+                    try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
+                }
+                if self.effectConfig.activeCustomMask?.id == updated.id {
+                    self.effectConfig.activeCustomMask = updated
+                }
+                self.statusBanner = "Fused \(updated.sourceAngleCount) angles into '\(updated.name)' for sharper likeness!"
             }
         }
     }

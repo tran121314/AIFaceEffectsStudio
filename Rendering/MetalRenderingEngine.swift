@@ -153,10 +153,12 @@ public final class MetalRenderingEngine: @unchecked Sendable {
 
         var activeNeuralTexture: MTLTexture?
         var precomputedPatchMatrix: AffineMatrix2x3?
+        var patchEnhancedByGPEN = false
         if let patch = snapshot.neuralPatch,
            snapshot.configuration.avatarEffect == .customCharacterMask,
            snapshot.configuration.activeCustomMask?.id == patch.maskID {
             activeNeuralTexture = uploadNeuralPatch256(patch.rgbaBytes, width: patch.width, height: patch.height)
+            patchEnhancedByGPEN = patch.wasEnhancedByGPEN
             if patch.sourcePixelBuffer != nil {
                 precomputedPatchMatrix = patch.matrix256
             }
@@ -171,6 +173,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             customMaskCGImage: snapshot.customMaskCGImage,
             neuralSwapTexture: activeNeuralTexture,
             neuralPatchMatrix: precomputedPatchMatrix,
+            neuralEnhancedByGPEN: patchEnhancedByGPEN,
             aspectScale: aspectScale
         ) else {
             completion?(0, false)
@@ -201,6 +204,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
 
         var offscreenNeuralTex: MTLTexture?
         var offscreenPatchMatrix: AffineMatrix2x3?
+        var offscreenEnhancedByGPEN = false
         if configuration.avatarEffect == .customCharacterMask,
            let mask = configuration.activeCustomMask,
            mask.hasNeuralEmbedding,
@@ -208,6 +212,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
            let swapped = neuralEngine?.swapFaceSync(cgImage: srcCG, face: primaryFace, mask: mask) {
             offscreenNeuralTex = uploadNeuralPatch256(swapped.rgba256, width: 256, height: 256)
             offscreenPatchMatrix = swapped.matrix256
+            offscreenEnhancedByGPEN = swapped.enhanced
         }
 
         let width = sourceTexture.width
@@ -241,6 +246,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             customMaskCGImage: customMaskCGImage,
             neuralSwapTexture: offscreenNeuralTex,
             neuralPatchMatrix: offscreenPatchMatrix,
+            neuralEnhancedByGPEN: offscreenEnhancedByGPEN,
             aspectScale: SIMD2<Float>(1.0, 1.0)
         ) else {
             return nil
@@ -262,6 +268,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         customMaskCGImage: CGImage?,
         neuralSwapTexture: MTLTexture?,
         neuralPatchMatrix: AffineMatrix2x3?,
+        neuralEnhancedByGPEN: Bool,
         aspectScale: SIMD2<Float>
     ) -> Bool {
         guard let postFXPipeline,
@@ -344,7 +351,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 invAffineRow1: invRow1,
                 opacity: custom?.opacity ?? 1.0,
                 colorMatchStrength: custom?.colorMatchStrength ?? 0.55,
-                sharpness: 0.68,
+                sharpness: neuralEnhancedByGPEN ? 0.34 : 0.68,
                 featherRadius: custom?.featherRadius ?? 0.16,
                 hasLiveHull: 0
             )

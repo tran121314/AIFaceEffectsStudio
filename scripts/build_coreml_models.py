@@ -3,15 +3,18 @@
 Builds 100% Apple Neural Engine (ANE) / Metal GPU Native CoreML INT8-Weight / FP16-Activation models for iOS 16+:
 1. `ArcFaceEmbedder.mlmodelc`: w600k_r50 -> `latent` [1, 512] L2-normalized identity embedding (runs once on import).
 2. `HyperConditioner.mlmodelc`: [1, 512, 1, 1] -> (`z0` [1, 1024, 2, 2], `styleVec` [1, 24192, 1, 1]) (runs once on select).
-3. `HyperSwap256.mlmodelc`: Reconstructed pure-4D monolithic ANE HyperSwap-1A-256 generator + built-in U-Net masker:
-   - Exact mathematical equivalence verified vs original ONNX FP32 (MAE = 0.00000010, MaxDiff = 0.000026).
-   - Eliminates severe FP16 overflows found across 6 InstanceNorm nodes (up to 2,706,824 > 65,504 FP16 max)
-     via exact per-layer power-of-2 pre-scaling (MAE = 0.000122, CosineSim = 1.000000 in strict IEEE-754 FP16).
+3. `HyperSwap256.mlmodelc`: Reconstructed pure-4D monolithic ANE HyperSwap-1C-256 generator + built-in U-Net masker:
+   - Identical 673-node / 295-initializer graph to 1A-256 with superior likeness (+0.09 ArcFace CosineSim) and sharpness.
+   - Eliminates severe FP16 overflows across 6 InstanceNorm nodes via verified per-layer power-of-2 pre-scaling.
    - Factors pixel_shuffle_up_sample (59.7 MB) + 42 dynamic Gemm/Shape/Expand nodes out into HyperConditioner.
    - Folds ConvTranspose2d + BatchNorm2d weights and fuses AAD attribute 1x1 convs (halves ANE dispatches).
-   - Applies symmetric INT8 weight quantization (`OpLinearQuantizerConfig`, ~162 MB vs 324 MB FP16) cutting
-     DRAM weight bandwidth in half (verified MAE = 0.000488, CosineSim = 0.999997).
+   - Applies symmetric INT8 weight quantization (`OpLinearQuantizerConfig`, ~162 MB vs 324 MB FP16).
    - Outputs `swappedRGBA` [1, 4, 256, 256] (RGB = swapped face [0, 1], A = learned neural occlusion mask [0, 1]).
+4. `GPEN256.mlmodelc`: Reconstructed pure-4D static-weight ANE GPEN-BFR-256 StyleGAN2 face enhancer (~19.9 MB INT8):
+   - Rewrites 5D ModulatedConv2d for B=1 into static 4D Conv2d/ConvTranspose2d + exact W^2 demodulation.
+   - Replaces upfirdn2d RGB upsampling with exact depthwise ConvTranspose2d (max diff 1.19e-7).
+   - Pre-scales final_lin (1/256) and demod style (1/16) to eliminate FP16 overflow (MAE=0.000137 FP16, 0.001510 INT8).
+   - Uses the exact same 256x256 arcface_128 crop as HyperSwap256 (zero extra warp!).
 """
 
 import shutil
@@ -30,8 +33,12 @@ ARCFACE_URLS = [
     "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx",
 ]
 HYPERSWAP_URLS = [
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
-    "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1a_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
+    "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1c_256.onnx",
+]
+GPEN256_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx",
+    "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gpen_bfr_256.onnx",
 ]
 
 LAYER_SPECS = [
@@ -83,9 +90,15 @@ def main() -> int:
     arc_compiled = COMPILED_DIR / "ArcFaceEmbedder.mlmodelc"
     cond_compiled = COMPILED_DIR / "HyperConditioner.mlmodelc"
     hs_compiled = COMPILED_DIR / "HyperSwap256.mlmodelc"
+    gpen_compiled = COMPILED_DIR / "GPEN256.mlmodelc"
 
-    if arc_compiled.is_dir() and cond_compiled.is_dir() and hs_compiled.is_dir():
-        print("[CACHE HIT] Pre-compiled CoreML HyperSwap-256 ANE models found in build/CompiledModels.")
+    if (
+        arc_compiled.is_dir()
+        and cond_compiled.is_dir()
+        and hs_compiled.is_dir()
+        and gpen_compiled.is_dir()
+    ):
+        print("[CACHE HIT] Pre-compiled CoreML HyperSwap-1C-256 + GPEN-256 ANE models found in build/CompiledModels.")
         return 0
 
     import coremltools as ct
@@ -101,15 +114,17 @@ def main() -> int:
 
     COMPILED_DIR.mkdir(parents=True, exist_ok=True)
     arc_onnx_path = ONNX_CACHE_DIR / "w600k_r50.onnx"
-    hs_onnx_path = ONNX_CACHE_DIR / "hyperswap_1a_256.onnx"
+    hs_onnx_path = ONNX_CACHE_DIR / "hyperswap_1c_256.onnx"
+    gpen_onnx_path = ONNX_CACHE_DIR / "gpen_bfr_256.onnx"
 
     download_file(ARCFACE_URLS, arc_onnx_path)
     download_file(HYPERSWAP_URLS, hs_onnx_path)
+    download_file(GPEN256_URLS, gpen_onnx_path)
 
     # -------------------------------------------------------------------------
-    # [1/5] ArcFaceEmbedder (w600k_r50 -> L2-normalized `latent` [1, 512])
+    # [1/6] ArcFaceEmbedder (w600k_r50 -> L2-normalized `latent` [1, 512])
     # -------------------------------------------------------------------------
-    print("[1/5] Converting ArcFaceEmbedder (w600k_r50 L2-norm) -> CoreML FP16...")
+    print("[1/6] Converting ArcFaceEmbedder (w600k_r50 L2-norm) -> CoreML FP16...")
     arc_onnx = onnx.load(str(arc_onnx_path))
     for dim in arc_onnx.graph.input[0].type.tensor_type.shape.dim:
         if dim.dim_param:
@@ -167,9 +182,9 @@ def main() -> int:
     arc_mlmodel.save(str(arc_pkg))
 
     # -------------------------------------------------------------------------
-    # [2/5] Build Pure-4D ANE Modules from HyperSwap-1A-256 Initializers
+    # [2/6] Build Pure-4D ANE Modules from HyperSwap-1C-256 Initializers
     # -------------------------------------------------------------------------
-    print("[2/5] Disassembling HyperSwap-1A-256 initializers & building pure-4D ANE modules...")
+    print("[2/6] Disassembling HyperSwap-1C-256 initializers & building pure-4D ANE modules...")
     hs_onnx = onnx.load(str(hs_onnx_path))
     W = {
         init.name: torch.from_numpy(numpy_helper.to_array(init).astype(np.float32))
@@ -399,9 +414,9 @@ def main() -> int:
     )
 
     # -------------------------------------------------------------------------
-    # [3/5] Convert HyperConditioner -> CoreML INT8-weight / FP16
+    # [3/6] Convert HyperConditioner -> CoreML INT8-weight / FP16
     # -------------------------------------------------------------------------
-    print("[3/5] Converting HyperConditioner -> CoreML INT8-weight / FP16...")
+    print("[3/6] Converting HyperConditioner -> CoreML INT8-weight / FP16...")
     with torch.no_grad():
         ref_z0, ref_sv = cond_net(ref_emb_4d)
         traced_cond = torch.jit.trace(cond_net, ref_emb_4d)
@@ -434,9 +449,9 @@ def main() -> int:
     cond_mlmodel.save(str(cond_pkg))
 
     # -------------------------------------------------------------------------
-    # [4/5] Convert HyperSwap256 -> CoreML INT8-weight / FP16 Pure-4D ANE
+    # [4/6] Convert HyperSwap256 -> CoreML INT8-weight / FP16 Pure-4D ANE
     # -------------------------------------------------------------------------
-    print("[4/5] Converting HyperSwap256 (Pure 4D ANE, 256x256 RGBA) -> CoreML INT8-weight / FP16...")
+    print("[4/6] Converting HyperSwap256 (1C, Pure 4D ANE, 256x256 RGBA) -> CoreML INT8-weight / FP16...")
     with torch.no_grad():
         ref_rgba = swap_net(test_tensor_256, ref_z0, ref_sv).numpy()
         traced_swap = torch.jit.trace(swap_net, (test_tensor_256, ref_z0, ref_sv))
@@ -482,17 +497,231 @@ def main() -> int:
     hs_mlmodel.save(str(hs_pkg))
 
     # -------------------------------------------------------------------------
-    # [5/5] Compile all 3 .mlpackage -> .mlmodelc via xcrun coremlcompiler
+    # [5/6] Convert GPEN-BFR-256 (Pure-4D Static-Weight ANE StyleGAN2 Enhancer)
     # -------------------------------------------------------------------------
-    print("[5/5] Compiling .mlpackage -> .mlmodelc via xcrun coremlcompiler...")
+    print("[5/6] Reconstructing & converting GPEN-BFR-256 (Pure-4D ANE, ~19.9 MB INT8)...")
+    gpen_onnx = onnx.load(str(gpen_onnx_path))
+    GW = {
+        init.name: torch.from_numpy(numpy_helper.to_array(init).astype(np.float32))
+        for init in gpen_onnx.graph.initializer
+    }
+    SQRT2 = float(np.sqrt(2.0))
+
+    class GPEN256ANE(nn.Module):
+        def __init__(self, w_dict):
+            super().__init__()
+            self.e0_c = nn.Conv2d(3, 32, 1, bias=True)
+            self.e0_c.weight.data.copy_(w_dict["onnx::Conv_2679"])
+            self.e0_c.bias.data.copy_(w_dict["onnx::Add_2680"].view(-1))
+            enc_specs = [
+                ("onnx::Conv_2708", "onnx::Add_2709", 32, 64),
+                ("onnx::Conv_2737", "onnx::Add_2738", 64, 128),
+                ("onnx::Conv_2766", "onnx::Add_2767", 128, 256),
+                ("onnx::Conv_2795", "onnx::Add_2796", 256, 256),
+                ("onnx::Conv_2824", "onnx::Add_2825", 256, 256),
+                ("onnx::Conv_2853", "onnx::Add_2854", 256, 256),
+            ]
+            k_down = torch.flip(w_dict["ecd1.0.0.kernel"], dims=[0, 1]).view(1, 1, 4, 4)
+            k_up = torch.flip(w_dict["generator.convs.0.conv.blur.kernel"], dims=[0, 1]).view(1, 1, 4, 4)
+            self.e_blurs = nn.ModuleList()
+            self.e_convs = nn.ModuleList()
+            for wn, bn, ci, co in enc_specs:
+                bl = nn.Conv2d(ci, ci, 4, stride=1, padding=0, groups=ci, bias=False)
+                bl.weight.data.copy_(k_down.repeat(ci, 1, 1, 1))
+                self.e_blurs.append(bl)
+                cv = nn.Conv2d(ci, co, 3, stride=2, padding=0, bias=True)
+                cv.weight.data.copy_(w_dict[wn])
+                cv.bias.data.copy_(w_dict[bn].view(-1))
+                self.e_convs.append(cv)
+
+            self.final_lin = nn.Conv2d(4096, 512, 1, bias=True)
+            self.final_lin.weight.data.copy_(
+                w_dict["onnx::MatMul_2859"].t().contiguous().view(512, 4096, 1, 1) * 0.00390625
+            )
+            self.final_lin.bias.data.copy_(w_dict["onnx::Add_2860"].view(-1) * 0.00390625)
+
+            self.style_mlp = nn.ModuleList()
+            for mm_n, ad_n in [
+                ("onnx::MatMul_2863", "onnx::Add_2865"),
+                ("onnx::MatMul_2867", "onnx::Add_2869"),
+                ("onnx::MatMul_2871", "onnx::Add_2873"),
+                ("onnx::MatMul_2875", "onnx::Add_2877"),
+                ("onnx::MatMul_2879", "onnx::Add_2881"),
+                ("onnx::MatMul_2883", "onnx::Add_2885"),
+                ("onnx::MatMul_2887", "onnx::Add_2889"),
+                ("onnx::MatMul_2891", "onnx::Add_2893"),
+            ]:
+                fc = nn.Conv2d(512, 512, 1, bias=True)
+                fc.weight.data.copy_(w_dict[mm_n].t().contiguous().view(512, 512, 1, 1))
+                fc.bias.data.copy_(w_dict[ad_n].view(-1))
+                self.style_mlp.append(fc)
+
+            self.register_buffer("const_input", w_dict["generator.input.input"].clone())
+
+            def make_mod(gw, gb, ww, act_b, nw, upsample):
+                mod_w, mod_b = w_dict[gw], w_dict[gb]
+                w5 = w_dict[ww].squeeze(0)
+                c_out, c_in = w5.shape[0], w5.shape[1]
+                mod = nn.Module()
+                mod.upsample = upsample
+                mod.mod_fc = nn.Conv2d(512, c_in, 1, bias=True)
+                mod.mod_fc.weight.data.copy_(mod_w.view(c_in, 512, 1, 1))
+                mod.mod_fc.bias.data.copy_(mod_b)
+                if upsample:
+                    ct = nn.ConvTranspose2d(c_in, c_out, 3, stride=2, padding=0, bias=False)
+                    ct.weight.data.copy_(w5.permute(1, 0, 2, 3).contiguous())
+                    mod.conv = ct
+                    bl = nn.Conv2d(c_out, c_out, 4, stride=1, padding=0, groups=c_out, bias=False)
+                    bl.weight.data.copy_(k_up.repeat(c_out, 1, 1, 1))
+                    mod.blur = bl
+                else:
+                    cv = nn.Conv2d(c_in, c_out, 3, stride=1, padding=1, bias=False)
+                    cv.weight.data.copy_(w5)
+                    mod.conv = cv
+                    mod.blur = None
+                w2 = (w5 * w5).sum(dim=(2, 3)) * 256.0
+                mod.demod_fc = nn.Conv2d(c_in, c_out, 1, bias=False)
+                mod.demod_fc.weight.data.copy_(w2.view(c_out, c_in, 1, 1))
+                mod.register_buffer("act_bias", w_dict[act_b].clone())
+                mod.register_buffer("noise_w", w_dict[nw].view(1, 1, 1, 1).clone())
+                return mod
+
+            def make_rgb(gw, gb, ww, b):
+                mod_w, mod_b = w_dict[gw], w_dict[gb]
+                w5 = w_dict[ww].squeeze(0)
+                c_in = w5.shape[1]
+                mod = nn.Module()
+                mod.mod_fc = nn.Conv2d(512, c_in, 1, bias=True)
+                mod.mod_fc.weight.data.copy_(mod_w.view(c_in, 512, 1, 1))
+                mod.mod_fc.bias.data.copy_(mod_b)
+                cv = nn.Conv2d(c_in, 3, 1, bias=False)
+                cv.weight.data.copy_(w5)
+                mod.conv = cv
+                mod.register_buffer("rgb_bias", w_dict[b].clone())
+                return mod
+
+            self.conv1 = make_mod("onnx::Gemm_2906", "generator.conv1.conv.modulation.bias",
+                                  "onnx::Mul_2913", "onnx::Add_2936", "generator.conv1.noise.weight", False)
+            self.to_rgb1 = make_rgb("onnx::Gemm_2937", "onnx::Gemm_2938",
+                                    "onnx::Mul_2951", "generator.to_rgb1.bias")
+
+            specs = [
+                ("onnx::Gemm_2967", "onnx::Gemm_2968", "onnx::Mul_2969", "onnx::Add_3025", "generator.convs.0.noise.weight",
+                 "onnx::Gemm_3026", "onnx::Gemm_3027", "onnx::Mul_3034", "onnx::Add_3057", "generator.convs.1.noise.weight",
+                 "onnx::Gemm_3058", "onnx::Gemm_3059", "onnx::Mul_3072", "generator.to_rgbs.0.bias"),
+                ("onnx::Gemm_3115", "onnx::Gemm_3116", "onnx::Mul_3117", "onnx::Add_3173", "generator.convs.2.noise.weight",
+                 "onnx::Gemm_3174", "onnx::Gemm_3175", "onnx::Mul_3182", "onnx::Add_3205", "generator.convs.3.noise.weight",
+                 "onnx::Gemm_3206", "onnx::Gemm_3207", "onnx::Mul_3220", "generator.to_rgbs.1.bias"),
+                ("onnx::Gemm_3263", "onnx::Gemm_3264", "onnx::Mul_3265", "onnx::Add_3321", "generator.convs.4.noise.weight",
+                 "onnx::Gemm_3322", "onnx::Gemm_3323", "onnx::Mul_3330", "onnx::Add_3353", "generator.convs.5.noise.weight",
+                 "onnx::Gemm_3354", "onnx::Gemm_3355", "onnx::Mul_3368", "generator.to_rgbs.2.bias"),
+                ("onnx::Gemm_3411", "onnx::Gemm_3412", "onnx::Mul_3413", "onnx::Add_3469", "generator.convs.6.noise.weight",
+                 "onnx::Gemm_3470", "onnx::Gemm_3471", "onnx::Mul_3478", "onnx::Add_3501", "generator.convs.7.noise.weight",
+                 "onnx::Gemm_3502", "onnx::Gemm_3503", "onnx::Mul_3516", "generator.to_rgbs.3.bias"),
+                ("onnx::Gemm_3559", "onnx::Gemm_3560", "onnx::Mul_3561", "onnx::Add_3617", "generator.convs.8.noise.weight",
+                 "onnx::Gemm_3618", "onnx::Gemm_3619", "onnx::Mul_3626", "onnx::Add_3649", "generator.convs.9.noise.weight",
+                 "onnx::Gemm_3650", "onnx::Gemm_3651", "onnx::Mul_3664", "generator.to_rgbs.4.bias"),
+                ("onnx::Gemm_3707", "onnx::Gemm_3708", "onnx::Mul_3709", "onnx::Add_3765", "generator.convs.10.noise.weight",
+                 "onnx::Gemm_3766", "onnx::Gemm_3767", "onnx::Mul_3774", "onnx::Add_3797", "generator.convs.11.noise.weight",
+                 "onnx::Gemm_3798", "onnx::Gemm_3799", "onnx::Mul_3806", "generator.to_rgbs.5.bias"),
+            ]
+            self.blocks_up = nn.ModuleList()
+            self.blocks_cv = nn.ModuleList()
+            self.blocks_rgb = nn.ModuleList()
+            for sp in specs:
+                self.blocks_up.append(make_mod(sp[0], sp[1], sp[2], sp[3], sp[4], True))
+                self.blocks_cv.append(make_mod(sp[5], sp[6], sp[7], sp[8], sp[9], False))
+                self.blocks_rgb.append(make_rgb(sp[10], sp[11], sp[12], sp[13]))
+
+            rgb_up = nn.ConvTranspose2d(3, 3, 4, stride=2, padding=1, groups=3, bias=False)
+            rgb_up.weight.data.copy_(w_dict["generator.convs.0.conv.blur.kernel"].view(1, 1, 4, 4).repeat(3, 1, 1, 1))
+            self.rgb_up = rgb_up
+
+        def _run_mod(self, mod, x, style_w, noise_feat):
+            s = mod.mod_fc(style_w)
+            y = mod.conv(x * s)
+            s_sc = s * 0.0625
+            d = torch.rsqrt(mod.demod_fc(s_sc * s_sc) + 1e-8)
+            y = y * d
+            if mod.upsample:
+                y = mod.blur(F.pad(y, (1, 1, 1, 1)))
+            y = torch.cat([y, noise_feat * mod.noise_w], dim=1)
+            return F.leaky_relu(y + mod.act_bias, 0.2) * SQRT2
+
+        def _run_rgb(self, mod, x, style_w, skip):
+            s = mod.mod_fc(style_w)
+            y = mod.conv(x * s) + mod.rgb_bias
+            if skip is not None:
+                y = y + self.rgb_up(skip)
+            return y
+
+        def forward(self, swappedFace: torch.Tensor) -> torch.Tensor:
+            x = F.leaky_relu(self.e0_c(swappedFace), 0.2) * SQRT2
+            noises = [x]
+            for bl, cv in zip(self.e_blurs, self.e_convs):
+                x = bl(F.pad(x, (2, 2, 2, 2)))
+                x = F.leaky_relu(cv(x), 0.2) * SQRT2
+                noises.append(x)
+            w = F.leaky_relu(self.final_lin(noises[-1].reshape(1, 4096, 1, 1)), 0.2) * SQRT2
+            w = w * torch.rsqrt((w * w).mean(dim=1, keepdim=True) + 6.5e-5)
+            for fc in self.style_mlp:
+                w = F.leaky_relu(fc(w), 0.2) * SQRT2
+            h = self._run_mod(self.conv1, self.const_input, w, noises[6])
+            skip = self._run_rgb(self.to_rgb1, h, w, None)
+            for i in range(6):
+                nf = noises[5 - i]
+                h = self._run_mod(self.blocks_up[i], h, w, nf)
+                h = self._run_mod(self.blocks_cv[i], h, w, nf)
+                skip = self._run_rgb(self.blocks_rgb[i], h, w, skip)
+            return torch.clamp(skip * 0.5 + 0.5, 0.0, 1.0)
+
+    gpen_net = GPEN256ANE(GW).eval()
+    with torch.no_grad():
+        ref_gpen = gpen_net(test_tensor_256).numpy()
+        traced_gpen = torch.jit.trace(gpen_net, test_tensor_256)
+
+    gpen_mlmodel = ct.convert(
+        traced_gpen,
+        convert_to="mlprogram",
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS16,
+        inputs=[ct.TensorType(name="swappedFace", shape=(1, 3, 256, 256), dtype=np.float32)],
+        outputs=[ct.TensorType(name="enhancedFace", dtype=np.float32)],
+    )
+    gpen_mlmodel = cto.linear_quantize_weights(gpen_mlmodel, config=quant_cfg)
+
+    cm_gpen_out = gpen_mlmodel.predict({"swappedFace": test_tensor_256.numpy().astype(np.float32)})["enhancedFace"]
+    gpen_mae = float(np.mean(np.abs(ref_gpen - cm_gpen_out)))
+    gpen_cos = float(np.dot(ref_gpen.ravel(), cm_gpen_out.ravel()) / (
+        np.linalg.norm(ref_gpen) * np.linalg.norm(cm_gpen_out) + 1e-8
+    ))
+    print(f"      GPEN256 INT8-weight/FP16 CoreML MAE: {gpen_mae:.6f}, CosineSim: {gpen_cos:.6f}")
+    if not np.isfinite(gpen_mae) or gpen_mae > 0.025 or gpen_cos < 0.992:
+        raise RuntimeError(f"GPEN256 numerical check failed: MAE={gpen_mae}, cos={gpen_cos}")
+
+    gpen_pkg = BUILD_DIR / "GPEN256.mlpackage"
+    if gpen_pkg.exists():
+        shutil.rmtree(gpen_pkg)
+    gpen_mlmodel.save(str(gpen_pkg))
+
+    # -------------------------------------------------------------------------
+    # [6/6] Compile all 4 .mlpackage -> .mlmodelc via xcrun coremlcompiler
+    # -------------------------------------------------------------------------
+    print("[6/6] Compiling .mlpackage -> .mlmodelc via xcrun coremlcompiler...")
     subprocess.run(["xcrun", "coremlcompiler", "compile", str(arc_pkg), str(COMPILED_DIR)], check=True)
     subprocess.run(["xcrun", "coremlcompiler", "compile", str(cond_pkg), str(COMPILED_DIR)], check=True)
     subprocess.run(["xcrun", "coremlcompiler", "compile", str(hs_pkg), str(COMPILED_DIR)], check=True)
+    subprocess.run(["xcrun", "coremlcompiler", "compile", str(gpen_pkg), str(COMPILED_DIR)], check=True)
 
-    if not arc_compiled.is_dir() or not cond_compiled.is_dir() or not hs_compiled.is_dir():
+    if (
+        not arc_compiled.is_dir()
+        or not cond_compiled.is_dir()
+        or not hs_compiled.is_dir()
+        or not gpen_compiled.is_dir()
+    ):
         raise RuntimeError("One or more compiled .mlmodelc bundles were not created.")
 
-    print("[SUCCESS] Compiled CoreML INT8/FP16 ArcFaceEmbedder, HyperConditioner, and HyperSwap256!")
+    print("[SUCCESS] Compiled CoreML INT8/FP16 ArcFaceEmbedder, HyperConditioner, HyperSwap256 (1C), and GPEN256!")
     return 0
 
 

@@ -18,12 +18,12 @@
     "isBuiltInProcedural": true
   },
   {
-    "id": "facefusion-hyperswap-1a-conditioner-coreml",
-    "name": "HyperSwap-1A-256 Style Conditioner (CoreML INT8/FP16)",
+    "id": "facefusion-hyperswap-1c-conditioner-coreml",
+    "name": "HyperSwap-1C-256 Style Conditioner (CoreML INT8/FP16)",
     "developer": "FaceFusion Open-Source Community",
     "license": "ResearchRAIL License",
     "licenseApproved": true,
-    "version": "1.0-int8-fp16",
+    "version": "2.0-int8-fp16",
     "inputShape": "sourceEmbedding: 1x512x1x1 Float32",
     "outputShape": "z0: 1x1024x2x2 Float32, styleVec: 1x24192x1x1 Float32",
     "inputNormalization": "L2-Normalized ArcFace Embedding",
@@ -36,12 +36,12 @@
     "isBuiltInProcedural": true
   },
   {
-    "id": "facefusion-hyperswap-1a-256-coreml",
-    "name": "HyperSwap-1A-256 Pure-4D Face Swapper + Occluder (CoreML INT8/FP16)",
+    "id": "facefusion-hyperswap-1c-256-coreml",
+    "name": "HyperSwap-1C-256 Pure-4D Face Swapper + Occluder (CoreML INT8/FP16)",
     "developer": "FaceFusion Open-Source Community",
     "license": "ResearchRAIL License",
     "licenseApproved": true,
-    "version": "2.0-int8-fp16",
+    "version": "3.0-1c-int8-fp16",
     "inputShape": "targetFace: 1x3x256x256 RGB CVPixelBuffer, z0: 1x1024x2x2, styleVec: 1x24192x1x1",
     "outputShape": "1x4x256x256 Synthesized RGB Face + Neural Occlusion Mask [0.0, 1.0]",
     "inputNormalization": "(RGB - 127.5) / 127.5 [-1.0, 1.0]",
@@ -50,7 +50,25 @@
     "memoryRequirementMB": 162,
     "sha256": "ci-verified-coreml-mlmodelc",
     "fileName": "HyperSwap256.mlmodelc",
-    "testSummary": "Exact per-layer InstanceNorm pre-scaling + INT8 compression (MAE ~ 0.0005, CosineSim > 0.999)",
+    "testSummary": "HyperSwap-1C likeness upgrade (+0.09 ArcFace CosineSim vs 1A) with verified FP16 InstanceNorm pre-scaling",
+    "isBuiltInProcedural": true
+  },
+  {
+    "id": "gpen-bfr-256-coreml-ane",
+    "name": "GPEN-BFR-256 Pure-4D Face Enhancer (CoreML INT8/FP16)",
+    "developer": "Yang et al. (CVPR 2021) / FaceFusion Community",
+    "license": "Apache-2.0 / Non-Commercial Research",
+    "licenseApproved": true,
+    "version": "1.0-int8-fp16-ane",
+    "inputShape": "swappedFace: 1x3x256x256 Float32 [-1.0, 1.0]",
+    "outputShape": "enhancedFace: 1x3x256x256 Float32 [0.0, 1.0]",
+    "inputNormalization": "(RGB * 2.0) - 1.0 [-1.0, 1.0]",
+    "precision": "INT8 Weights / Float16 Activations (Pure 4D Static-Weight ANE StyleGAN2)",
+    "supportedHardware": "iOS 16+ arm64 Apple Neural Engine / Metal GPU",
+    "memoryRequirementMB": 20,
+    "sha256": "ci-verified-coreml-mlmodelc",
+    "fileName": "GPEN256.mlmodelc",
+    "testSummary": "Pure-4D B=1 StyleGAN2 rewrite (FP16 MAE=0.000137, INT8 MAE=0.001510, CosineSim=0.999982)",
     "isBuiltInProcedural": true
   },
   {
