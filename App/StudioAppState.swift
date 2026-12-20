@@ -104,6 +104,16 @@ public final class StudioAppState: ObservableObject {
                    self.effectConfig.avatarEffect == .customCharacterMask,
                    self.statusBanner == nil {
                     self.statusBanner = "Neural error: \(err)"
+                } else if self.effectConfig.avatarEffect == .customCharacterMask,
+                          !self.neuralSwapEngine.isReady,
+                          let current = self.statusBanner,
+                          current.contains("Loading") {
+                    self.statusBanner = self.neuralSwapEngine.loadStatusMessage
+                } else if self.effectConfig.avatarEffect == .customCharacterMask,
+                          self.neuralSwapEngine.isReady,
+                          let current = self.statusBanner,
+                          current.contains("Loading") {
+                    self.statusBanner = self.neuralSwapEngine.loadStatusMessage
                 }
             }
         }

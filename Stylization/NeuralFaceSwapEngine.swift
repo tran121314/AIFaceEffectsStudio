@@ -61,9 +61,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private let inferenceQueue = DispatchQueue(label: "com.aifaceeffects.neural.hyperswap256", qos: .userInteractive)
     private let arcLoadQueue = DispatchQueue(label: "com.aifaceeffects.neural.arcloader", qos: .userInitiated)
     private let swapLoadQueue = DispatchQueue(label: "com.aifaceeffects.neural.swaploader", qos: .userInitiated)
+    private let gpenLoadQueue = DispatchQueue(label: "com.aifaceeffects.neural.gpenloader", qos: .utility)
     private let aligner = UmeyamaAligner()
     private let modelManager: ModelManager
     private let lock = NSLock()
+    private let predictLock = NSLock()
 
     private var arcFaceModel: MLModel?
     private var conditionerModel: MLModel?
@@ -71,6 +73,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private var gpenModel: MLModel?
     private var isLoadingArcFace: Bool = false
     private var isLoadingHyperSwap: Bool = false
+    private var isLoadingGPEN: Bool = false
     private var isBusy: Bool = false
     private var reusableCrop256: CVPixelBuffer?
     private var reusableGpenInput: MLMultiArray?
@@ -82,7 +85,9 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     /// Optional zero-copy Metal GPU 256x256 affine cropper wired by `MetalRenderingEngine`.
     public var gpuWarpCropper: (@Sendable (CVPixelBuffer, AffineMatrix2x3, CVPixelBuffer) -> Bool)?
 
-    public var computePreference: NeuralComputePreference = .neuralEngine
+    /// Default `.auto` (`.all` = Apple AOT ANE+GPU hybrid, proven working in `7facf0f`).
+    /// Forcing `.cpuAndNeuralEngine` on 162 MB INT8 HyperSwap can hang `aned` for minutes or stall startup.
+    public var computePreference: NeuralComputePreference = .auto
     public var enhancerEnabledLive: Bool = true
     public var enhancerBlend: Float = 0.72
     public var preferMetalGPU: Bool {
@@ -153,6 +158,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         cachedStyleVec = nil
         isLoadingArcFace = false
         isLoadingHyperSwap = false
+        isLoadingGPEN = false
         loadStatusMessage = "Reloading CoreML models..."
         lock.unlock()
         loadModelsAsync()
@@ -211,7 +217,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             self.arcFaceModel = loadedArc
             self.isArcFaceReady = true
             if !self.isReady {
-                self.loadStatusMessage = "ArcFace Ready • Loading HyperSwap-256..."
+                self.loadStatusMessage = "ArcFace Ready • Loading HyperSwap-1C..."
             }
             lock.unlock()
             return true
@@ -243,7 +249,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             return true
         }
         isLoadingHyperSwap = true
-        loadStatusMessage = "Loading HyperSwap-256 INT8/FP16..."
+        loadStatusMessage = "Loading HyperConditioner..."
         lock.unlock()
 
         defer {
@@ -252,10 +258,16 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             lock.unlock()
         }
 
-        guard let condURL = modelManager.resolveCompiledModelURL(resourceName: "HyperConditioner"),
-              let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256") else {
+        let condURL = modelManager.resolveCompiledModelURL(resourceName: "HyperConditioner")
+        let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256")
+        guard let condURL, let swapURL else {
+            var missing: [String] = []
+            if condURL == nil { missing.append("HyperConditioner.mlmodelc") }
+            if swapURL == nil { missing.append("HyperSwap256.mlmodelc") }
+            let msg = "Missing bundle: \(missing.joined(separator: ", "))"
             lock.lock()
-            loadStatusMessage = "HyperConditioner/HyperSwap256 missing from bundle."
+            loadStatusMessage = msg
+            lastInferenceError = msg
             lock.unlock()
             return false
         }
@@ -266,30 +278,26 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         case .neuralEngine: modeLabel = "ANE"
         case .metalGPU:     modeLabel = "Metal GPU"
         }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
         do {
             let loadedCond = try MLModel(contentsOf: condURL, configuration: makeArcFaceConfiguration())
-            let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
-            var loadedGPEN: MLModel?
-            if let gpenURL = modelManager.resolveCompiledModelURL(resourceName: "GPEN256") {
-                loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: makeHyperSwapConfiguration())
-                if loadedGPEN == nil {
-                    let fb = MLModelConfiguration()
-                    fb.computeUnits = .all
-                    fb.allowLowPrecisionAccumulationOnGPU = true
-                    loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: fb)
-                }
-            }
             lock.lock()
             self.conditionerModel = loadedCond
+            self.loadStatusMessage = "Loading HyperSwap-1C (\(modeLabel))..."
+            lock.unlock()
+
+            let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
+            let dt = CFAbsoluteTimeGetCurrent() - t0
+            lock.lock()
             self.hyperSwapModel = loadedSwap
-            self.gpenModel = loadedGPEN
-            self.isGPENReady = (loadedGPEN != nil)
             self.isReady = true
-            self.loadStatusMessage = loadedGPEN != nil
-                ? "HyperSwap-1C + GPEN-256 \(modeLabel) Ready"
-                : "HyperSwap-1C \(modeLabel) Ready"
+            self.loadStatusMessage = String(format: "HyperSwap-1C %@ Ready (%.1fs)", modeLabel, dt)
             self.lastInferenceError = nil
             lock.unlock()
+
+            // Load GPEN-256 asynchronously on a separate utility queue so it NEVER blocks HyperSwap rendering!
+            loadGPENAsync()
             return true
         } catch {
             let fallbackConfig = MLModelConfiguration()
@@ -298,21 +306,16 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             do {
                 let loadedCond = try MLModel(contentsOf: condURL, configuration: fallbackConfig)
                 let loadedSwap = try MLModel(contentsOf: swapURL, configuration: fallbackConfig)
-                var loadedGPEN: MLModel?
-                if let gpenURL = modelManager.resolveCompiledModelURL(resourceName: "GPEN256") {
-                    loadedGPEN = try? MLModel(contentsOf: gpenURL, configuration: fallbackConfig)
-                }
+                let dt = CFAbsoluteTimeGetCurrent() - t0
                 lock.lock()
                 self.conditionerModel = loadedCond
                 self.hyperSwapModel = loadedSwap
-                self.gpenModel = loadedGPEN
-                self.isGPENReady = (loadedGPEN != nil)
                 self.isReady = true
-                self.loadStatusMessage = loadedGPEN != nil
-                    ? "HyperSwap-1C + GPEN-256 Fallback Ready"
-                    : "HyperSwap-1C Fallback Ready"
+                self.loadStatusMessage = String(format: "HyperSwap-1C Fallback Ready (%.1fs)", dt)
                 self.lastInferenceError = nil
                 lock.unlock()
+
+                loadGPENAsync()
                 return true
             } catch {
                 lock.lock()
@@ -322,6 +325,40 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 self.lastInferenceError = error.localizedDescription
                 lock.unlock()
                 return false
+            }
+        }
+    }
+
+    private func loadGPENAsync() {
+        lock.lock()
+        guard !isLoadingGPEN, gpenModel == nil else {
+            lock.unlock()
+            return
+        }
+        isLoadingGPEN = true
+        lock.unlock()
+
+        gpenLoadQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.isLoadingGPEN = false
+                self.lock.unlock()
+            }
+            guard let gpenURL = self.modelManager.resolveCompiledModelURL(resourceName: "GPEN256") else {
+                return
+            }
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = .all
+            cfg.allowLowPrecisionAccumulationOnGPU = true
+            if let loaded = try? MLModel(contentsOf: gpenURL, configuration: cfg) {
+                self.lock.lock()
+                self.gpenModel = loaded
+                self.isGPENReady = true
+                if self.isReady {
+                    self.loadStatusMessage = "HyperSwap-1C + GPEN-256 Ready"
+                }
+                self.lock.unlock()
             }
         }
     }
@@ -582,6 +619,9 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         enableEnhancer: Bool,
         enhancerBlend: Float
     ) -> (rgba: [UInt8], enhanced: Bool)? {
+        predictLock.lock()
+        defer { predictLock.unlock() }
+
         guard let (z0, styleVec) = prepareConditionedTensors(maskID: maskID, latent512: latent512) else {
             return nil
         }

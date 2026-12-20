@@ -5,7 +5,7 @@ public struct SettingsView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var confirmWipe = false
     @State private var showModelImporter = false
-    @State private var computePref: NeuralComputePreference = .neuralEngine
+    @State private var computePref: NeuralComputePreference = .auto
     @State private var compileStatus: String?
 
     public init(appState: StudioAppState) {
@@ -49,8 +49,10 @@ public struct SettingsView: View {
                         }
                     }
                     .onChange(of: computePref) { newValue in
-                        appState.neuralSwapEngine.computePreference = newValue
-                        appState.neuralSwapEngine.reloadModels()
+                        if appState.neuralSwapEngine.computePreference != newValue {
+                            appState.neuralSwapEngine.computePreference = newValue
+                            appState.neuralSwapEngine.reloadModels()
+                        }
                     }
 
                     Toggle("Live GPEN-256 Face Enhancer", isOn: $appState.effectConfig.enhancerEnabledLive)
@@ -107,6 +109,9 @@ public struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onAppear {
+                computePref = appState.neuralSwapEngine.computePreference
+            }
             .fileImporter(
                 isPresented: $showModelImporter,
                 allowedContentTypes: [.item]
