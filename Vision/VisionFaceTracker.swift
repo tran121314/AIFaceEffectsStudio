@@ -19,6 +19,7 @@ public final class VisionFaceTracker: @unchecked Sendable {
     private let landmarksRequest: VNDetectFaceLandmarksRequest = {
         let req = VNDetectFaceLandmarksRequest()
         req.revision = VNDetectFaceLandmarksRequestRevision3
+        req.constellation = .constellation76Points
         return req
     }()
 
@@ -57,10 +58,11 @@ public final class VisionFaceTracker: @unchecked Sendable {
         }
     }
 
-    /// Runs Vision face landmark detection on a static CGImage (used for Photo Mode & Custom Character Mask Auto-Alignment).
+    /// Runs Vision 76-point constellation face landmark detection on a static CGImage.
     public func detect(in cgImage: CGImage, orientation: CGImagePropertyOrientation = .up) -> [TrackedFace] {
         let request = VNDetectFaceLandmarksRequest()
         request.revision = VNDetectFaceLandmarksRequestRevision3
+        request.constellation = .constellation76Points
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])

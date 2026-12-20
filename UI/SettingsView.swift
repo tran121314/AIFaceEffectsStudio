@@ -1,8 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct SettingsView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var confirmWipe = false
+    @State private var showModelImporter = false
+    @State private var dedicatedANE: Bool = true
+    @State private var compileStatus: String?
 
     public init(appState: StudioAppState) {
         self.appState = appState
@@ -36,8 +40,30 @@ public struct SettingsView: View {
                     Toggle("Studio Sound Effects", isOn: $appState.soundEffectsEnabled)
                 }
 
+                Section("Apple Neural Engine (Core ML)") {
+                    LabeledContent("Engine Status", value: appState.neuralSwapEngine.loadStatusMessage)
+
+                    Toggle("Dedicated ANE Mode (.cpuAndNeuralEngine)", isOn: $dedicatedANE)
+                        .onChange(of: dedicatedANE) { newValue in
+                            appState.neuralSwapEngine.preferDedicatedANE = newValue
+                            appState.neuralSwapEngine.reloadModels()
+                        }
+
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        Label("Compile Custom .mlpackage On-Device", systemImage: "cpu.fill")
+                    }
+
+                    if let compileStatus {
+                        Text(compileStatus)
+                            .font(.caption)
+                            .foregroundColor(.cyan)
+                    }
+                }
+
                 Section("Hardware Capabilities") {
-                    LabeledContent("TrueDepth ARKit", value: appState.trackingCoordinator.capabilities.supportsTrueDepthARKit ? "Supported" : "Vision Fallback")
+                    LabeledContent("TrueDepth ARKit", value: appState.trackingCoordinator.capabilities.supportsTrueDepthARKit ? "Supported" : "Vision 76-Pt Constellation")
                     LabeledContent("Front Tracker", value: appState.trackingCoordinator.capabilities.activeSourceForFrontCamera.rawValue)
                     LabeledContent("Rear Tracker", value: appState.trackingCoordinator.capabilities.activeSourceForBackCamera.rawValue)
                 }
@@ -71,6 +97,28 @@ public struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .fileImporter(
+                isPresented: $showModelImporter,
+                allowedContentTypes: [.item]
+            ) { result in
+                if case .success(let url) = result {
+                    compileStatus = "Compiling model on iPhone Neural Engine..."
+                    Task {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        do {
+                            _ = try await appState.modelManager.compileAndPersistOnDeviceModel(
+                                at: url,
+                                targetName: "InSwapper128"
+                            )
+                            appState.neuralSwapEngine.reloadModels()
+                            compileStatus = "On-device CoreML compilation succeeded & activated!"
+                        } catch {
+                            compileStatus = "Compile failed: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
             .alert("Erase All Local Data?", isPresented: $confirmWipe) {
                 Button("Erase Everything", role: .destructive) {
                     appState.wipeAllLocalData()

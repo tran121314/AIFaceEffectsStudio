@@ -105,6 +105,47 @@ public final class ModelManager: @unchecked Sendable {
         }
     }
 
+    /// Resolves an active `.mlmodelc` directory, preferring user-compiled on-device models in
+    /// Application Support (`VerifiedModels/`) before falling back to bundled app resources.
+    public func resolveCompiledModelURL(resourceName: String) -> URL? {
+        let overrideURL = modelsDirectory.appendingPathComponent("\(resourceName).mlmodelc", isDirectory: true)
+        if fileManager.fileExists(atPath: overrideURL.path) {
+            return overrideURL
+        }
+        return Bundle.main.url(forResource: resourceName, withExtension: "mlmodelc")
+    }
+
+    /// Compiles an uncompiled `.mlmodel` or `.mlpackage` directly on the user's iPhone using
+    /// Apple's official `MLModel.compileModel(at:)` API and moves the compiled `.mlmodelc`
+    /// from temporary storage into persistent `Application Support/VerifiedModels/`.
+    public func compileAndPersistOnDeviceModel(at sourceURL: URL, targetName: String) async throws -> URL {
+        let ext = sourceURL.pathExtension.lowercased()
+        if ext == "mlmodelc" {
+            let destURL = modelsDirectory.appendingPathComponent("\(targetName).mlmodelc", isDirectory: true)
+            if fileManager.fileExists(atPath: destURL.path) {
+                try fileManager.removeItem(at: destURL)
+            }
+            try fileManager.copyItem(at: sourceURL, to: destURL)
+            return destURL
+        }
+        guard ext == "mlpackage" || ext == "mlmodel" else {
+            throw ModelManagerError.unsupportedFileFormat(ext)
+        }
+
+        let tempCompiledURL = try await MLModel.compileModel(at: sourceURL)
+        defer {
+            try? fileManager.removeItem(at: tempCompiledURL)
+        }
+
+        try fileManager.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let permanentURL = modelsDirectory.appendingPathComponent("\(targetName).mlmodelc", isDirectory: true)
+        if fileManager.fileExists(atPath: permanentURL.path) {
+            try fileManager.removeItem(at: permanentURL)
+        }
+        try fileManager.moveItem(at: tempCompiledURL, to: permanentURL)
+        return permanentURL
+    }
+
     private func loadBundledManifest() {
         if let url = Bundle.main.url(forResource: "model_manifest", withExtension: "json"),
            let data = try? Data(contentsOf: url),

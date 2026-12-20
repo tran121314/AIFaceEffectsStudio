@@ -91,9 +91,21 @@ public struct UmeyamaAligner: Sendable {
         let lm = face.landmarks
 
         if lm.leftEye.count >= 3 && lm.rightEye.count >= 3 && lm.outerLips.count >= 4 {
-            let cA = lm.leftPupil ?? centroid(lm.leftEye)
-            let cB = lm.rightPupil ?? centroid(lm.rightEye)
             let rollAxis = SIMD2<Float>(cos(face.headPose.roll), sin(face.headPose.roll))
+            // Skull-locked eye socket center (midpoint of inner & outer eye canthus + contour centroid,
+            // intentionally ignoring moving pupil excursion so darting eye gaze never shifts the head pose!)
+            func skullLockedEyeCenter(_ pts: [SIMD2<Float>]) -> SIMD2<Float> {
+                let c = centroid(pts)
+                guard let minPt = pts.min(by: { simd_dot($0, rollAxis) < simd_dot($1, rollAxis) }),
+                      let maxPt = pts.max(by: { simd_dot($0, rollAxis) < simd_dot($1, rollAxis) }) else {
+                    return c
+                }
+                let canthusMid = (minPt + maxPt) * 0.5
+                return canthusMid * 0.70 + c * 0.30
+            }
+
+            let cA = skullLockedEyeCenter(lm.leftEye)
+            let cB = skullLockedEyeCenter(lm.rightEye)
             let aIsLeft = simd_dot(cA, rollAxis) <= simd_dot(cB, rollAxis)
 
             let eyeLeft = (aIsLeft ? cA : cB) * scale
@@ -477,5 +489,36 @@ public struct UmeyamaAligner: Sendable {
         var sum = SIMD2<Float>.zero
         for p in pts { sum += p }
         return sum / Float(pts.count)
+    }
+}
+
+/// Stabilizes the 4 independent 2D similarity matrix parameters (a=m00, b=m10, tx, ty)
+/// directly with One-Euro Filters to eliminate sub-pixel landmark shimmer during live 60 FPS rendering.
+public final class UmeyamaMatrixStabilizer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let filterA = OneEuroFilter1D(minCutoff: 1.5, beta: 0.06, dCutoff: 1.0)
+    private let filterB = OneEuroFilter1D(minCutoff: 1.5, beta: 0.06, dCutoff: 1.0)
+    private let filterTX = OneEuroFilter1D(minCutoff: 1.4, beta: 0.05, dCutoff: 1.0)
+    private let filterTY = OneEuroFilter1D(minCutoff: 1.4, beta: 0.05, dCutoff: 1.0)
+
+    public init() {}
+
+    public func stabilize(_ m: AffineMatrix2x3, timestamp: TimeInterval) -> AffineMatrix2x3 {
+        lock.lock()
+        defer { lock.unlock() }
+        let a = filterA.filter(value: m.m00, timestamp: timestamp)
+        let b = filterB.filter(value: m.m10, timestamp: timestamp)
+        let tx = filterTX.filter(value: m.tx, timestamp: timestamp)
+        let ty = filterTY.filter(value: m.ty, timestamp: timestamp)
+        return AffineMatrix2x3(m00: a, m01: -b, tx: tx, m10: b, m11: a, ty: ty)
+    }
+
+    public func reset() {
+        lock.lock()
+        filterA.reset()
+        filterB.reset()
+        filterTX.reset()
+        filterTY.reset()
+        lock.unlock()
     }
 }

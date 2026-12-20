@@ -66,6 +66,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private let meshBuilder = FaceMeshBuilder()
     private let faceMorpher = CanonicalFaceMorpher()
     private let umeyamaAligner = UmeyamaAligner()
+    private let umeyamaStabilizer = UmeyamaMatrixStabilizer()
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let occlusionHandler = OcclusionHandler()
 
@@ -288,7 +289,10 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                imageWidth: sourceTexture.width,
                imageHeight: sourceTexture.height
            ) {
-            let liveM128 = umeyamaAligner.estimateSimilarity(source5: liveKps5, targetSize: 128)
+            let rawM128 = umeyamaAligner.estimateSimilarity(source5: liveKps5, targetSize: 128)
+            let liveM128 = (primaryFace.timestamp > 0)
+                ? umeyamaStabilizer.stabilize(rawM128, timestamp: primaryFace.timestamp)
+                : rawM128
             let rows = liveM128.normalizedShaderRows(
                 cameraWidth: sourceTexture.width,
                 cameraHeight: sourceTexture.height,

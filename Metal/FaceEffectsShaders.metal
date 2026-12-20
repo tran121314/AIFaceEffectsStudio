@@ -309,16 +309,20 @@ fragment float4 neural_swap_composite_fragment(
     float edgeMask = smoothstep(0.012, 0.045, abs(lumEdge));
     float3 rgb = clamp(bicubicRGB + lumEdge * edgeMask * u.sharpness, 0.0, 1.0);
 
-    // 4. Gentle Skin-Tone & Room Lighting Harmonization
+    // 4. 2-Zone Directional Left/Right Cheek Illumination & Skin-Tone Harmonization
     if (u.colorMatchStrength > 0.01) {
-        float3 neuralSkinRef = (
-            neuralTex.sample(sLinear, float2(0.36, 0.58)).rgb +
-            neuralTex.sample(sLinear, float2(0.64, 0.58)).rgb +
-            neuralTex.sample(sLinear, float2(0.50, 0.54)).rgb
-        ) / 3.0;
-        float3 globalToneRatio = clamp(liveSkinRef / max(neuralSkinRef, float3(0.08)), float3(0.75), float3(1.32));
-        float harmonizeWeight = mix(u.colorMatchStrength * 0.40, min(0.95, u.colorMatchStrength + 0.35), 1.0 - faceMask);
-        rgb = mix(rgb, clamp(rgb * globalToneRatio, 0.0, 1.0), harmonizeWeight);
+        float3 liveLeftCheek  = cameraTex.sample(sLinear, clamp(cheekL_UV, 0.01, 0.99)).rgb;
+        float3 liveRightCheek = cameraTex.sample(sLinear, clamp(cheekR_UV, 0.01, 0.99)).rgb;
+        float3 neuLeftCheek   = neuralTex.sample(sLinear, float2(0.36, 0.58)).rgb;
+        float3 neuRightCheek  = neuralTex.sample(sLinear, float2(0.64, 0.58)).rgb;
+
+        float3 leftRatio  = clamp(liveLeftCheek  / max(neuLeftCheek,  float3(0.08)), float3(0.74), float3(1.34));
+        float3 rightRatio = clamp(liveRightCheek / max(neuRightCheek, float3(0.08)), float3(0.74), float3(1.34));
+        float lrBlend = smoothstep(0.32, 0.68, patchUV.x);
+        float3 directionalToneRatio = mix(leftRatio, rightRatio, lrBlend);
+
+        float harmonizeWeight = mix(u.colorMatchStrength * 0.42, min(0.95, u.colorMatchStrength + 0.35), 1.0 - faceMask);
+        rgb = mix(rgb, clamp(rgb * directionalToneRatio, 0.0, 1.0), harmonizeWeight);
     }
 
     return float4(rgb, clamp(faceMask * u.opacity, 0.0, 1.0));

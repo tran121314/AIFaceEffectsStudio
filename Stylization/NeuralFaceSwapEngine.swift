@@ -14,67 +14,105 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
     public let maskID: UUID
 }
 
-/// Native Apple CoreML Neural Engine (ANE) DeepFace Swapper executing:
-/// 1. `ArcFaceLatent.mlmodelc`: 112x112 aligned RGB face -> 512-D L2-normalized `inswapper` latent (`norm(norm(v) @ emap)`).
-/// 2. `InSwapper128.mlmodelc`: 128x128 aligned live target face + [1, 512] source latent -> 128x128 synthesized RGB face.
-/// Preserves 100% of the user's real-time facial expressions (smile, teeth, eye blink, wink, gaze, head pose, jaw width, lighting)
-/// while transferring the source identity without any 2D triangle tearing or jawline fat-stretching.
+/// Native Apple CoreML Neural Engine (ANE) DeepFace Swapper implementing Apple's official MLModel best practices:
+/// - Asynchronous `MLModel.load(contentsOf:configuration:)` so hardware ANE plan compilation never blocks threads.
+/// - `.cpuAndNeuralEngine` dedicated ANE scheduling so CoreML never contends with the 60 FPS Metal GPU camera shaders.
+/// - Zero-allocation `MLPredictionOptions.outputBackings` reusing a persistent `[1, 3, 128, 128]` output backing buffer.
+/// - Supports on-device compiled models via `ModelManager.resolveCompiledModelURL`.
 public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private let inferenceQueue = DispatchQueue(label: "com.aifaceeffects.neural.inswapper", qos: .userInteractive)
     private let aligner = UmeyamaAligner()
+    private let modelManager: ModelManager
     private let lock = NSLock()
 
     private var arcFaceModel: MLModel?
     private var inSwapperModel: MLModel?
     private var isBusy: Bool = false
     private var reusableCrop128: CVPixelBuffer?
+    private var reusableOutputBacking: MLMultiArray?
 
     private var cachedLatentArray: MLMultiArray?
     private var cachedLatentMaskID: UUID?
 
+    public var preferDedicatedANE: Bool = true
     public private(set) var isReady: Bool = false
-    public private(set) var loadStatusMessage: String = "Initializing Neural AI..."
+    public private(set) var loadStatusMessage: String = "Compiling Neural Engine Plan..."
 
-    public init() {
-        loadBundledModelsAsync()
+    public init(modelManager: ModelManager = .shared) {
+        self.modelManager = modelManager
+        self.reusableOutputBacking = try? MLMultiArray(shape: [1, 3, 128, 128], dataType: .float32)
+        loadModelsAsync()
     }
 
-    private func loadBundledModelsAsync() {
-        inferenceQueue.async { [weak self] in
+    private func makeOptimalConfiguration() -> MLModelConfiguration {
+        let config = MLModelConfiguration()
+        // Dedicated ANE (.cpuAndNeuralEngine) leaves 100% of the Metal GPU free for 60 FPS MTKView rendering
+        config.computeUnits = preferDedicatedANE ? .cpuAndNeuralEngine : .all
+        config.allowLowPrecisionAccumulationOnGPU = true
+        return config
+    }
+
+    public func reloadModels() {
+        lock.lock()
+        isReady = false
+        arcFaceModel = nil
+        inSwapperModel = nil
+        loadStatusMessage = "Reloading Neural Engine Plan..."
+        lock.unlock()
+        loadModelsAsync()
+    }
+
+    private func loadModelsAsync() {
+        let arcURL = modelManager.resolveCompiledModelURL(resourceName: "ArcFaceLatent")
+        let swapURL = modelManager.resolveCompiledModelURL(resourceName: "InSwapper128")
+
+        guard let arcURL, let swapURL else {
+            lock.lock()
+            isReady = false
+            loadStatusMessage = "Neural CoreML models not found."
+            lock.unlock()
+            return
+        }
+
+        let config = makeOptimalConfiguration()
+        Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            let config = MLModelConfiguration()
-            config.computeUnits = .all // Apple Neural Engine (ANE) + Metal GPU + CPU
-
-            let arcURL = Bundle.main.url(forResource: "ArcFaceLatent", withExtension: "mlmodelc")
-            let swapURL = Bundle.main.url(forResource: "InSwapper128", withExtension: "mlmodelc")
-
-            guard let arcURL, let swapURL else {
-                self.lock.lock()
-                self.isReady = false
-                self.loadStatusMessage = "Neural CoreML models not bundled in this build."
-                self.lock.unlock()
-                return
-            }
-
             do {
-                let loadedArc = try MLModel(contentsOf: arcURL, configuration: config)
-                let loadedSwap = try MLModel(contentsOf: swapURL, configuration: config)
+                async let loadedArc = MLModel.load(contentsOf: arcURL, configuration: config)
+                async let loadedSwap = MLModel.load(contentsOf: swapURL, configuration: config)
+                let (arc, swap) = try await (loadedArc, loadedSwap)
+
                 self.lock.lock()
-                self.arcFaceModel = loadedArc
-                self.inSwapperModel = loadedSwap
+                self.arcFaceModel = arc
+                self.inSwapperModel = swap
                 self.isReady = true
-                self.loadStatusMessage = "InSwapper-128 + ArcFace ANE Active"
+                self.loadStatusMessage = "InSwapper-128 Dedicated ANE Active"
                 self.lock.unlock()
             } catch {
-                self.lock.lock()
-                self.isReady = false
-                self.loadStatusMessage = "Neural load error: \(error.localizedDescription)"
-                self.lock.unlock()
+                // Fallback to .all if a specific Simulator/device lacks ANE support for a subgraph
+                let fallbackConfig = MLModelConfiguration()
+                fallbackConfig.computeUnits = .all
+                fallbackConfig.allowLowPrecisionAccumulationOnGPU = true
+                do {
+                    let arc = try await MLModel.load(contentsOf: arcURL, configuration: fallbackConfig)
+                    let swap = try await MLModel.load(contentsOf: swapURL, configuration: fallbackConfig)
+                    self.lock.lock()
+                    self.arcFaceModel = arc
+                    self.inSwapperModel = swap
+                    self.isReady = true
+                    self.loadStatusMessage = "InSwapper-128 ANE+GPU Active"
+                    self.lock.unlock()
+                } catch {
+                    self.lock.lock()
+                    self.isReady = false
+                    self.loadStatusMessage = "Neural load error: \(error.localizedDescription)"
+                    self.lock.unlock()
+                }
             }
         }
     }
 
-    /// Ensures models are loaded synchronously when called from offline Photo/Video export or Face Import.
+    /// Ensures models are loaded synchronously when called immediately during Photo/Video export or Face Import.
     public func ensureLoadedSync() -> Bool {
         lock.lock()
         if isReady {
@@ -83,12 +121,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         }
         lock.unlock()
 
-        let config = MLModelConfiguration()
-        config.computeUnits = .all
-        guard let arcURL = Bundle.main.url(forResource: "ArcFaceLatent", withExtension: "mlmodelc"),
-              let swapURL = Bundle.main.url(forResource: "InSwapper128", withExtension: "mlmodelc") else {
+        guard let arcURL = modelManager.resolveCompiledModelURL(resourceName: "ArcFaceLatent"),
+              let swapURL = modelManager.resolveCompiledModelURL(resourceName: "InSwapper128") else {
             return false
         }
+        let config = makeOptimalConfiguration()
         do {
             let loadedArc = try MLModel(contentsOf: arcURL, configuration: config)
             let loadedSwap = try MLModel(contentsOf: swapURL, configuration: config)
@@ -96,7 +133,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             self.arcFaceModel = loadedArc
             self.inSwapperModel = loadedSwap
             self.isReady = true
-            self.loadStatusMessage = "InSwapper-128 + ArcFace ANE Active"
+            self.loadStatusMessage = "InSwapper-128 Dedicated ANE Active"
             lock.unlock()
             return true
         } catch {
@@ -209,6 +246,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private func runInSwapperLocked(crop128: CVPixelBuffer, maskID: UUID, latent512: [Float]) -> [UInt8]? {
         lock.lock()
         let model = inSwapperModel
+        let backing = reusableOutputBacking
         lock.unlock()
         guard let model else { return nil }
 
@@ -216,7 +254,6 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         if cachedLatentMaskID == maskID, let existing = cachedLatentArray {
             latentMulti = existing
         } else {
-            // Native 4D (1, 512, 1, 1) BC11 layout for zero-reshape Apple Neural Engine execution
             guard let arr = try? MLMultiArray(shape: [1, 512, 1, 1], dataType: .float32) else { return nil }
             for i in 0..<512 {
                 arr[[0, NSNumber(value: i), 0, 0]] = NSNumber(value: latent512[i])
@@ -231,7 +268,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 "targetFace": MLFeatureValue(pixelBuffer: crop128),
                 "sourceLatent": MLFeatureValue(multiArray: latentMulti)
             ])
-            let prediction = try model.prediction(from: provider)
+            let options = MLPredictionOptions()
+            if let backing {
+                options.outputBackings = ["swappedFace": backing]
+            }
+            let prediction = try model.prediction(from: provider, options: options)
             guard let outMulti = prediction.featureValue(for: "swappedFace")?.multiArrayValue else {
                 return nil
             }
@@ -255,8 +296,6 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         return result
     }
 
-    /// Converts `[1, 3, 128, 128]` NCHW RGB `[0..1]` MLMultiArray (Float16 or Float32, honoring strides)
-    /// into contiguous `128 * 128 * 4` RGBA8 bytes in `< 0.1 ms`.
     private func convertNCHWMultiArrayToRGBA8(_ array: MLMultiArray) -> [UInt8]? {
         let h = 128
         let w = 128
@@ -299,7 +338,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                     let idx = rowOff + x * xStride
                     let outIdx = outRow + x * 4
                     rgba[outIdx]     = UInt8(clamping: Int(rPlane[idx] * 255.0 + 0.5))
-                    rgba[outIdx + 1] = UInt8(clamping: Int(gPlane[idx] * 255.0 + 0.5))
+                    rgba[outIdx + 1] = UInt8(clamping: Int(gPlane[idx]) * 255.0 + 0.5))
                     rgba[outIdx + 2] = UInt8(clamping: Int(bPlane[idx] * 255.0 + 0.5))
                 }
             }
