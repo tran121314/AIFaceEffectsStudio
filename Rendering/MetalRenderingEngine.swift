@@ -49,8 +49,8 @@ private struct NeuralSwapUniformsGPU {
     var sharpness: Float
     var featherRadius: Float
     var hasLiveHull: Int32
-    var pad0: Int32 = 0
-    var pad1: Int32 = 0
+    var enableSplit: Int32
+    var splitPosition: Float
     var pad2: Int32 = 0
 }
 
@@ -77,10 +77,16 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let occlusionHandler = OcclusionHandler()
 
-    private var reusableNeuralTex256: MTLTexture?
+    private var neuralTexRing: [MTLTexture] = []
+    private var neuralTexRingIndex: Int = 0
+    private var liveFrameCounter: Int = 0
     private var maskTextureCache: [String: MTLTexture] = [:]
     private let cacheLock = NSLock()
     private let startTime = CFAbsoluteTimeGetCurrent()
+
+    /// Optional live-recording sink: receives rendered frame texture (CPU-readable `.shared` copy) only while recording.
+    public var onRecordedFrame: (@Sendable (MTLTexture, TimeInterval) -> Void)?
+    public var isRecordingActive: Bool = false
 
     public init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -181,11 +187,82 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         }
 
         commandBuffer.present(drawable)
-        commandBuffer.addCompletedHandler { cb in
+        commandBuffer.addCompletedHandler { [weak self] cb in
             let ms = (CFAbsoluteTimeGetCurrent() - begin) * 1000.0
             completion?(ms, cb.status == .completed)
+            if let self {
+                self.cacheLock.lock()
+                self.liveFrameCounter += 1
+                let shouldFlush = (self.liveFrameCounter % 120 == 0)
+                self.cacheLock.unlock()
+                if shouldFlush, let cache = self.textureCache {
+                    CVMetalTextureCacheFlush(cache, 0)
+                }
+            }
         }
         commandBuffer.commit()
+
+        // Optional real-time MP4 recording capture (zero overhead when `isRecordingActive == false`)
+        if isRecordingActive, let sink = onRecordedFrame {
+            captureRenderedFrameForRecording(
+                sourceTexture: sourceTexture,
+                faces: snapshot.faces,
+                configuration: snapshot.configuration,
+                customMaskCGImage: snapshot.customMaskCGImage,
+                neuralSwapTexture: activeNeuralTexture,
+                neuralPatchMatrix: precomputedPatchMatrix,
+                neuralEnhancedByGPEN: patchEnhancedByGPEN,
+                timestamp: CFAbsoluteTimeGetCurrent() - startTime,
+                sink: sink
+            )
+        }
+    }
+
+    private func captureRenderedFrameForRecording(
+        sourceTexture: MTLTexture,
+        faces: [TrackedFace],
+        configuration: StudioEffectConfiguration,
+        customMaskCGImage: CGImage?,
+        neuralSwapTexture: MTLTexture?,
+        neuralPatchMatrix: AffineMatrix2x3?,
+        neuralEnhancedByGPEN: Bool,
+        timestamp: TimeInterval,
+        sink: @escaping @Sendable (MTLTexture, TimeInterval) -> Void
+    ) {
+        let w = sourceTexture.width
+        let h = sourceTexture.height
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let outTex = device.makeTexture(descriptor: desc),
+              let cb = commandQueue.makeCommandBuffer() else { return }
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = outTex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        guard encodeRenderPasses(
+            commandBuffer: cb,
+            renderPassDescriptor: rpd,
+            sourceTexture: sourceTexture,
+            faces: faces,
+            configuration: configuration,
+            customMaskCGImage: customMaskCGImage,
+            neuralSwapTexture: neuralSwapTexture,
+            neuralPatchMatrix: neuralPatchMatrix,
+            neuralEnhancedByGPEN: neuralEnhancedByGPEN,
+            aspectScale: SIMD2<Float>(1.0, 1.0)
+        ) else { return }
+        cb.addCompletedHandler { completedCB in
+            if completedCB.status == .completed {
+                sink(outTex, timestamp)
+            }
+        }
+        cb.commit()
     }
 
     /// Offscreen full-resolution Metal renderer for Photo Mode & Video Mode (runs Neural InSwapper-128 synchronously if available).
@@ -353,7 +430,9 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 colorMatchStrength: custom?.colorMatchStrength ?? 0.55,
                 sharpness: neuralEnhancedByGPEN ? 0.34 : 0.68,
                 featherRadius: custom?.featherRadius ?? 0.16,
-                hasLiveHull: 0
+                hasLiveHull: 0,
+                enableSplit: configuration.showBeforeAfterSplit ? 1 : 0,
+                splitPosition: configuration.splitPosition
             )
 
             encoder.setRenderPipelineState(neuralSwapPipeline)
@@ -484,15 +563,24 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        reusableNeuralTex256 = device.makeTexture(descriptor: desc)
+        // Triple-buffered ring avoids CPU tex.replace racing with previous frame's GPU read
+        neuralTexRing = (0..<3).compactMap { _ in device.makeTexture(descriptor: desc) }
+        neuralTexRingIndex = 0
     }
 
     private func uploadNeuralPatch256(_ rgbaBytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
         guard width == 256, height == 256, rgbaBytes.count == width * height * 4 else { return nil }
-        if reusableNeuralTex256 == nil {
+        cacheLock.lock()
+        if neuralTexRing.isEmpty {
             allocateReusableNeuralTexture()
         }
-        guard let tex = reusableNeuralTex256 else { return nil }
+        guard !neuralTexRing.isEmpty else {
+            cacheLock.unlock()
+            return nil
+        }
+        let tex = neuralTexRing[neuralTexRingIndex % neuralTexRing.count]
+        neuralTexRingIndex = (neuralTexRingIndex + 1) % neuralTexRing.count
+        cacheLock.unlock()
         rgbaBytes.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 tex.replace(

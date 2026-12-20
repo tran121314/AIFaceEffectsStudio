@@ -51,6 +51,9 @@ public final class CameraManager: NSObject, @unchecked Sendable {
 
     private let frameProcessor = VideoFrameProcessor(maxInflightFrames: 2)
     private var observers: [NSObjectProtocol] = []
+    private var rotationCoordinatorStorage: NSObject?
+    private var rotationObservation: NSKeyValueObservation?
+    private var shouldRunSession: Bool = false
 
     public override init() {
         super.init()
@@ -59,7 +62,12 @@ public final class CameraManager: NSObject, @unchecked Sendable {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
-        stopSession()
+        rotationObservation?.invalidate()
+        rotationObservation = nil
+        rotationCoordinatorStorage = nil
+        if session.isRunning {
+            session.stopRunning()
+        }
     }
 
     public func requestPermission(completion: @escaping @Sendable (Bool) -> Void) {
@@ -94,6 +102,7 @@ public final class CameraManager: NSObject, @unchecked Sendable {
             }
 
             do {
+                self.shouldRunSession = true
                 try self.configureSessionLocked()
                 if !self.session.isRunning {
                     self.session.startRunning()
@@ -110,6 +119,7 @@ public final class CameraManager: NSObject, @unchecked Sendable {
     public func stopSession() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.shouldRunSession = false
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -141,6 +151,9 @@ public final class CameraManager: NSObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.currentOrientation = orientation
+            if #available(iOS 17.0, *), self.rotationCoordinatorStorage != nil {
+                return
+            }
             self.applyConnectionSettingsLocked()
         }
     }
@@ -263,16 +276,23 @@ public final class CameraManager: NSObject, @unchecked Sendable {
 
     private func applyConnectionSettingsLocked() {
         guard let connection = videoOutput.connection(with: .video) else { return }
-        if #available(iOS 17.0, *) {
-            let angle: CGFloat
-            switch currentOrientation {
-            case .portrait: angle = 90
-            case .portraitUpsideDown: angle = 270
-            case .landscapeLeft: angle = 0
-            case .landscapeRight: angle = 180
+        if #available(iOS 17.0, *), let device = currentInput?.device {
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+            rotationCoordinatorStorage = coordinator
+            let initialAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+            if connection.isVideoRotationAngleSupported(initialAngle) {
+                connection.videoRotationAngle = initialAngle
             }
-            if connection.isVideoRotationAngleSupported(angle) {
-                connection.videoRotationAngle = angle
+            rotationObservation?.invalidate()
+            rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] coord, _ in
+                guard let self else { return }
+                let angle = coord.videoRotationAngleForHorizonLevelCapture
+                self.sessionQueue.async { [weak self] in
+                    guard let self, let conn = self.videoOutput.connection(with: .video) else { return }
+                    if conn.isVideoRotationAngleSupported(angle) {
+                        conn.videoRotationAngle = angle
+                    }
+                }
             }
         } else {
             if connection.isVideoOrientationSupported {
@@ -309,9 +329,27 @@ public final class CameraManager: NSObject, @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.delegate?.cameraManager(self, didChangeInterruptionState: false)
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.shouldRunSession, !self.session.isRunning else { return }
+                self.session.startRunning()
+                self.isRunning = true
+            }
         }
 
-        observers = [interrupted, ended]
+        let runtimeError = nc.addObserver(
+            forName: .AVCaptureSessionRuntimeError,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.shouldRunSession, !self.session.isRunning else { return }
+                self.session.startRunning()
+                self.isRunning = true
+            }
+        }
+
+        observers = [interrupted, ended, runtimeError]
     }
 }
 

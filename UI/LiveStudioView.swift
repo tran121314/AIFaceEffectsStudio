@@ -235,11 +235,7 @@ public struct LiveStudioView: View {
                 }
 
                 Button {
-                    appState.isRecordingLiveVideo.toggle()
-                    appState.audioEngine.playShutterClick()
-                    appState.statusBanner = appState.isRecordingLiveVideo
-                        ? "Live recording active (offline)."
-                        : "Recording stopped."
+                    Task { await appState.toggleLiveVideoRecording() }
                 } label: {
                     ZStack {
                         Circle()

@@ -67,8 +67,8 @@ struct NeuralSwapUniforms {
     float sharpness;
     float featherRadius;
     int hasLiveHull;
-    int pad0;
-    int pad1;
+    int enableSplit;
+    float splitPosition;
     int pad2;
 };
 
@@ -257,6 +257,9 @@ fragment float4 neural_swap_composite_fragment(
     constant float2* hullPoints [[buffer(1)]]
 ) {
     float2 camUV = clamp(in.uv, float2(0.0), float2(1.0));
+    if (u.enableSplit != 0 && camUV.x < u.splitPosition) {
+        return float4(0.0);
+    }
     float2 patchUV = float2(
         dot(u.affineRow0.xy, camUV) + u.affineRow0.z,
         dot(u.affineRow1.xy, camUV) + u.affineRow1.z

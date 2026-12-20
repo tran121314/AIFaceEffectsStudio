@@ -4,6 +4,7 @@ import Combine
 import CoreVideo
 import CoreImage
 import UIKit
+import Photos
 
 @MainActor
 public final class StudioAppState: ObservableObject {
@@ -39,6 +40,7 @@ public final class StudioAppState: ObservableObject {
     public let metalEngine: MetalRenderingEngine?
     public let photoPipeline: PhotoEffectsPipeline
     public let videoPipeline: VideoProcessingPipeline
+    public let liveVideoRecorder = LiveVideoRecorder()
     public let audioEngine = StudioAudioEngine()
     public let customMaskImporter: CustomCharacterMaskImporter
     public let performanceMonitor = PerformanceMonitor()
@@ -47,6 +49,7 @@ public final class StudioAppState: ObservableObject {
     public let modelManager = ModelManager.shared
     public let lifecycleManager = DataLifecycleManager()
 
+    private let captureCIContext = CIContext(options: [.cacheIntermediates: false])
     private var telemetryTimer: Timer?
 
     public init() {
@@ -208,22 +211,73 @@ public final class StudioAppState: ObservableObject {
             return
         }
         let ci = CIImage(cvPixelBuffer: buffer)
-        let ctx = CIContext()
-        guard let cg = ctx.createCGImage(ci, from: ci.extent) else { return }
-        let ui = UIImage(cgImage: cg, scale: 1.0, orientation: .up)
-        guard let processed = photoPipeline.renderProcessedPhoto(
-            source: ui,
-            faces: snap.faces,
-            effectConfig: effectConfig,
-            editParams: PhotoEditParameters(),
-            includeWatermark: true
-        ) else { return }
+        let ctx = captureCIContext
+        let config = effectConfig
+        let pipeline = photoPipeline
+        let processed: UIImage? = await Task.detached(priority: .userInitiated) {
+            guard let cg = ctx.createCGImage(ci, from: ci.extent) else { return nil }
+            let ui = UIImage(cgImage: cg, scale: 1.0, orientation: .up)
+            return pipeline.renderProcessedPhoto(
+                source: ui,
+                faces: snap.faces,
+                effectConfig: config,
+                editParams: PhotoEditParameters(),
+                includeWatermark: true
+            )
+        }.value
+        guard let processed else {
+            statusBanner = "Failed to render photo."
+            return
+        }
 
         do {
             try await photoPipeline.saveToPhotoLibrary(processed)
             statusBanner = "Photo saved with AI GENERATED EFFECT label."
         } catch {
             statusBanner = error.localizedDescription
+        }
+    }
+
+    public func toggleLiveVideoRecording() async {
+        audioEngine.playShutterClick()
+        if !isRecordingLiveVideo {
+            let outURL = storageManager.makeTemporaryExportURL(extension: "mp4")
+            let recorder = liveVideoRecorder
+            recorder.start(outputURL: outURL)
+            metalEngine?.onRecordedFrame = { tex, ts in
+                recorder.appendTexture(tex, timestamp: ts)
+            }
+            metalEngine?.isRecordingActive = true
+            isRecordingLiveVideo = true
+            statusBanner = "Recording live MP4..."
+        } else {
+            metalEngine?.isRecordingActive = false
+            metalEngine?.onRecordedFrame = nil
+            isRecordingLiveVideo = false
+            statusBanner = "Saving video..."
+            if let savedURL = await liveVideoRecorder.stop() {
+                do {
+                    try await saveVideoURLToPhotos(savedURL)
+                    statusBanner = "Live video saved to Photos."
+                } catch {
+                    statusBanner = error.localizedDescription
+                }
+                try? FileManager.default.removeItem(at: savedURL)
+            } else {
+                statusBanner = "Recording stopped (no frames captured)."
+            }
+        }
+    }
+
+    public func saveVideoURLToPhotos(_ url: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(domain: "StudioAppState", code: 403, userInfo: [
+                NSLocalizedDescriptionKey: "Photo Library write permission denied."
+            ])
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
         }
     }
 
@@ -325,7 +379,6 @@ public final class StudioAppState: ObservableObject {
     /// Fuses an additional photo/angle into an existing character's ArcFace 512-D embedding (FaceFusion `get_average_face`).
     public func addAngleToCustomCharacter(_ mask: CustomCharacterMask, image: UIImage) {
         statusBanner = "Fusing new angle into '\(mask.name)'..."
-        let importer = customMaskImporter
         let neural = neuralSwapEngine
         Task.detached(priority: .userInitiated) { [weak self] in
             let upright = image.normalizedUpImage(maxDimension: 1800)
@@ -344,7 +397,6 @@ public final class StudioAppState: ObservableObject {
                 }
                 return
             }
-            _ = importer
             let merged = mask.hasNeuralEmbedding
                 ? NeuralFaceSwapEngine.mergeAveragedLatent(
                     existing: mask.sourceLatent512,

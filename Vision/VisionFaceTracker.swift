@@ -49,7 +49,7 @@ public final class VisionFaceTracker: @unchecked Sendable {
             roiFrameCounter += 1
             var usedROI = false
 
-            if !cachedVisionBoxes.isEmpty && (roiFrameCounter % 6 != 0) {
+            if !cachedVisionBoxes.isEmpty && (roiFrameCounter % 4 != 0) {
                 let seededObs = cachedVisionBoxes.map { box -> VNFaceObservation in
                     let padX = box.width * 0.14
                     let padY = box.height * 0.14
@@ -63,7 +63,14 @@ public final class VisionFaceTracker: @unchecked Sendable {
                 }
                 landmarksRequest.inputFaceObservations = seededObs
                 try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: exif)
-                if let res = landmarksRequest.results, !res.isEmpty, res.allSatisfy({ $0.confidence >= 0.50 && $0.landmarks != nil }) {
+                if let res = landmarksRequest.results,
+                   !res.isEmpty,
+                   res.allSatisfy({ obs in
+                       guard obs.confidence >= 0.50, let lm = obs.landmarks else { return false }
+                       return (lm.leftEye?.pointCount ?? 0) >= 3 &&
+                              (lm.rightEye?.pointCount ?? 0) >= 3 &&
+                              (lm.outerLips?.pointCount ?? 0) >= 4
+                   }) {
                     usedROI = true
                     cachedVisionBoxes = res.map { $0.boundingBox }
                 }

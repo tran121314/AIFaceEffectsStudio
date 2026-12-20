@@ -2,6 +2,7 @@ import Foundation
 import CoreML
 import CoreImage
 import CoreVideo
+import Metal
 
 /// Offline Non-Photorealistic (NPR) AI Stylization Engine.
 /// Supports verified Core ML .mlpackage/.mlmodelc stylization models via ModelManager

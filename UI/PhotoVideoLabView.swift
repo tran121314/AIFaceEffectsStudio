@@ -17,6 +17,7 @@ public struct PhotoVideoLabView: View {
     @State private var videoStatus: String = "Idle"
     @State private var isExportingVideo = false
     @State private var exportedVideoURL: URL?
+    @State private var isProcessingPhoto = false
     @State private var labMessage: String?
 
     public init(appState: StudioAppState) {
@@ -114,6 +115,30 @@ public struct PhotoVideoLabView: View {
                                     .buttonStyle(.bordered)
                                 }
                             }
+
+                            if let outURL = exportedVideoURL {
+                                HStack(spacing: 12) {
+                                    Button {
+                                        Task {
+                                            do {
+                                                try await appState.saveVideoURLToPhotos(outURL)
+                                                labMessage = "Saved exported MP4 to Photos."
+                                            } catch {
+                                                labMessage = error.localizedDescription
+                                            }
+                                        }
+                                    } label: {
+                                        Label("Save Video to Photos", systemImage: "square.and.arrow.down")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.cyan)
+
+                                    ShareLink(item: outURL) {
+                                        Label("Share MP4", systemImage: "square.and.arrow.up")
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
                         }
                         .padding()
                         .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
@@ -131,12 +156,19 @@ public struct PhotoVideoLabView: View {
             .navigationTitle("Photo & Video Lab")
             .onChange(of: selectedPhotoItem) { item in
                 guard let item else { return }
+                isProcessingPhoto = true
                 Task {
                     if let data = try? await item.loadTransferable(type: Data.self),
                        let ui = UIImage(data: data) {
                         sourceImage = ui
-                        detectedFaces = appState.photoPipeline.detectFaces(in: ui)
+                        let pipeline = appState.photoPipeline
+                        let faces = await Task.detached(priority: .userInitiated) {
+                            pipeline.detectFaces(in: ui)
+                        }.value
+                        detectedFaces = faces
                         regeneratePhotoPreview()
+                    } else {
+                        isProcessingPhoto = false
                     }
                 }
             }
@@ -162,6 +194,9 @@ public struct PhotoVideoLabView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .onChange(of: appState.effectConfig.avatarEffect) { _ in
+                    regeneratePhotoPreview()
+                }
 
                 Picker("Style", selection: $appState.effectConfig.stylization) {
                     ForEach(StylizationMode.allCases) { mode in
@@ -169,6 +204,9 @@ public struct PhotoVideoLabView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .onChange(of: appState.effectConfig.stylization) { _ in
+                    regeneratePhotoPreview()
+                }
             }
 
             HStack {
@@ -184,10 +222,11 @@ public struct PhotoVideoLabView: View {
             }
 
             HStack(spacing: 12) {
-                Button("Render Preview") {
+                Button(isProcessingPhoto ? "Rendering..." : "Render Preview") {
                     regeneratePhotoPreview()
                 }
                 .buttonStyle(.bordered)
+                .disabled(isProcessingPhoto)
 
                 Button("Save to Photos") {
                     Task {
@@ -210,13 +249,24 @@ public struct PhotoVideoLabView: View {
 
     private func regeneratePhotoPreview() {
         guard let src = sourceImage else { return }
-        previewImage = appState.photoPipeline.renderProcessedPhoto(
-            source: src,
-            faces: detectedFaces,
-            effectConfig: appState.effectConfig,
-            editParams: editParams,
-            includeWatermark: true
-        )
+        isProcessingPhoto = true
+        let faces = detectedFaces
+        let config = appState.effectConfig
+        let params = editParams
+        let pipeline = appState.photoPipeline
+        Task.detached(priority: .userInitiated) {
+            let rendered = pipeline.renderProcessedPhoto(
+                source: src,
+                faces: faces,
+                effectConfig: config,
+                editParams: params,
+                includeWatermark: true
+            )
+            await MainActor.run {
+                self.previewImage = rendered
+                self.isProcessingPhoto = false
+            }
+        }
     }
 
     private func startVideoProcessing(inputURL: URL) {
