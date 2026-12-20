@@ -89,6 +89,11 @@ public final class StudioAppState: ObservableObject {
                 }
                 self.telemetry.facesDetected = m.facesCount
                 self.telemetry.droppedFrames = self.cameraCoordinator.droppedFrames
+                if let err = self.neuralSwapEngine.lastInferenceError,
+                   self.effectConfig.avatarEffect == .customCharacterMask,
+                   self.statusBanner == nil {
+                    self.statusBanner = "Neural error: \(err)"
+                }
             }
         }
     }
@@ -204,26 +209,35 @@ public final class StudioAppState: ObservableObject {
         }
     }
 
-    /// Imports any person/character face, extracts its 512-D ArcFace + emap neural identity on ANE, and activates 60 FPS swap.
+    /// Imports any person/character face off the main thread, extracts its 512-D ArcFace identity, and activates HyperSwap-256.
     public func importAndActivateCustomCharacter(image: UIImage, name: String) {
-        do {
-            let imported = try customMaskImporter.importCharacterGraphic(from: image, name: name)
-            customCharacterMasks.insert(imported.mask, at: 0)
-            try storageManager.saveCustomMasksIndex(customCharacterMasks)
-            if let cg = imported.previewImage.cgImage {
-                metalEngine?.registerCustomMaskTexture(id: imported.mask.id.uuidString, cgImage: cg)
+        statusBanner = "Preparing AI face identity..."
+        let importer = customMaskImporter
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let imported = try importer.importCharacterGraphic(from: image, name: name)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.customCharacterMasks.insert(imported.mask, at: 0)
+                    try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
+                    if let cg = imported.previewImage.cgImage {
+                        self.metalEngine?.registerCustomMaskTexture(id: imported.mask.id.uuidString, cgImage: cg)
+                    }
+                    self.renderBridge.clearNeuralPatch()
+                    self.effectConfig.activeCustomMask = imported.mask
+                    self.effectConfig.avatarEffect = .customCharacterMask
+                    self.storageUsageBytes = self.storageManager.totalStorageBytes()
+                    if imported.mask.hasNeuralEmbedding {
+                        self.statusBanner = "HyperSwap-256 HD AI Active: '\(imported.mask.name)'"
+                    } else {
+                        self.statusBanner = "No neural embedding (\(self.neuralSwapEngine.loadStatusMessage))"
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.statusBanner = "Import failed: \(error.localizedDescription)"
+                }
             }
-            renderBridge.clearNeuralPatch()
-            effectConfig.activeCustomMask = imported.mask
-            effectConfig.avatarEffect = .customCharacterMask
-            storageUsageBytes = storageManager.totalStorageBytes()
-            if imported.mask.hasNeuralEmbedding {
-                statusBanner = "HyperSwap-256 HD AI Active: '\(imported.mask.name)'"
-            } else {
-                statusBanner = "Applied '\(imported.mask.name)' (AR Mask mode)"
-            }
-        } catch {
-            statusBanner = "Import failed: \(error.localizedDescription)"
         }
     }
 

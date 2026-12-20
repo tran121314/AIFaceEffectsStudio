@@ -60,7 +60,6 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private var hyperSwapModel: MLModel?
     private var isBusy: Bool = false
     private var reusableCrop256: CVPixelBuffer?
-    private var reusableOutputBacking: MLMultiArray?
 
     private var cachedLatentArray: MLMultiArray?
     private var cachedLatentMaskID: UUID?
@@ -68,10 +67,10 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public var preferMetalGPU: Bool = true
     public private(set) var isReady: Bool = false
     public private(set) var loadStatusMessage: String = "Compiling CoreML GPU Plan..."
+    public private(set) var lastInferenceError: String?
 
     public init(modelManager: ModelManager = .shared) {
         self.modelManager = modelManager
-        self.reusableOutputBacking = try? MLMultiArray(shape: [1, 4, 256, 256], dataType: .float32)
         loadModelsAsync()
     }
 
@@ -271,9 +270,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     private func runHyperSwapLocked(crop256: CVPixelBuffer, maskID: UUID, latent512: [Float]) -> [UInt8]? {
         lock.lock()
         let model = hyperSwapModel
-        let backing = reusableOutputBacking
         lock.unlock()
-        guard let model else { return nil }
+        guard let model else {
+            lastInferenceError = "HyperSwap256 model not loaded."
+            return nil
+        }
 
         let latentMulti: MLMultiArray
         if cachedLatentMaskID == maskID, let existing = cachedLatentArray {
@@ -293,16 +294,15 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 "targetFace": MLFeatureValue(pixelBuffer: crop256),
                 "sourceLatent": MLFeatureValue(multiArray: latentMulti)
             ])
-            let options = MLPredictionOptions()
-            if let backing {
-                options.outputBackings = ["swappedRGBA": backing]
-            }
-            let prediction = try model.prediction(from: provider, options: options)
+            let prediction = try model.prediction(from: provider)
             guard let outMulti = prediction.featureValue(for: "swappedRGBA")?.multiArrayValue else {
+                lastInferenceError = "Missing swappedRGBA output."
                 return nil
             }
+            lastInferenceError = nil
             return convertNCHW4ToRGBA8(outMulti)
         } catch {
+            lastInferenceError = error.localizedDescription
             return nil
         }
     }
