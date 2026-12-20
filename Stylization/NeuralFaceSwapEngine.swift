@@ -314,10 +314,13 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     }
 
     /// Pre-warms `HyperConditioner` (`z0` + `styleVec`) once when a character is selected so frame 1 has zero stall.
+    /// Waits safely on `inferenceQueue` for startup model loading to finish without raising a false error banner.
     public func prewarmConditioner(for mask: CustomCharacterMask) {
         guard mask.hasNeuralEmbedding else { return }
         inferenceQueue.async { [weak self] in
-            _ = self?.prepareConditionedTensors(maskID: mask.id, latent512: mask.sourceLatent512)
+            guard let self else { return }
+            guard self.ensureHyperSwapLoadedSync() else { return }
+            _ = self.prepareConditionedTensors(maskID: mask.id, latent512: mask.sourceLatent512)
         }
     }
 
@@ -433,11 +436,15 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         let condModel = conditionerModel
         lock.unlock()
 
-        guard let condModel,
-              let srcMulti = try? MLMultiArray(shape: [1, 512, 1, 1], dataType: .float32) else {
+        // Ensure HyperConditioner finished loading on swapLoadQueue before failing
+        guard let activeCondModel: MLModel = {
+            if let condModel { return condModel }
+            guard ensureHyperSwapLoadedSync() else { return nil }
             lock.lock()
-            lastInferenceError = "HyperConditioner model not loaded."
-            lock.unlock()
+            defer { lock.unlock() }
+            return conditionerModel
+        }(),
+              let srcMulti = try? MLMultiArray(shape: [1, 512, 1, 1], dataType: .float32) else {
             return nil
         }
         let ptr = srcMulti.dataPointer.assumingMemoryBound(to: Float.self)
@@ -449,7 +456,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "sourceEmbedding": MLFeatureValue(multiArray: srcMulti)
             ])
-            let out = try condModel.prediction(from: provider)
+            let out = try activeCondModel.prediction(from: provider)
             guard let z0 = out.featureValue(for: "z0")?.multiArrayValue,
                   let sv = out.featureValue(for: "styleVec")?.multiArrayValue else {
                 lock.lock()
@@ -461,6 +468,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             cachedMaskID = maskID
             cachedZ0 = z0
             cachedStyleVec = sv
+            lastInferenceError = nil
             lock.unlock()
             return (z0, sv)
         } catch {
