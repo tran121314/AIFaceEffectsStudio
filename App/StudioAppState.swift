@@ -136,15 +136,15 @@ public final class StudioAppState: ObservableObject {
         renderBridge.updateCameraBuffer(packet.pixelBuffer)
         cameraCoordinator.releaseFrameSlot()
 
-        let activeConfig = effectConfig
         let bridge = renderBridge
+        let activeConfig = bridge.currentConfiguration()
         let neural = neuralSwapEngine
 
         // 2. Non-blocking 5-point landmark tracking (drops immediately if busy -> zero queue lag)
         trackingCoordinator.processIfIdle(packet: packet) { [weak self] faces, trackMs in
             bridge.updateTrackedFaces(faces)
 
-            // 3. Non-blocking Apple Neural Engine InSwapper-128 face synthesis (drops if ANE busy)
+            // 3. Non-blocking Metal GPU HyperSwap-256 face synthesis (drops if GPU busy)
             if activeConfig.avatarEffect == .customCharacterMask,
                let activeMask = activeConfig.activeCustomMask,
                activeMask.hasNeuralEmbedding,
@@ -218,7 +218,7 @@ public final class StudioAppState: ObservableObject {
             effectConfig.avatarEffect = .customCharacterMask
             storageUsageBytes = storageManager.totalStorageBytes()
             if imported.mask.hasNeuralEmbedding {
-                statusBanner = "InSwapper-128 + ArcFace Neural AI Active: '\(imported.mask.name)'"
+                statusBanner = "HyperSwap-256 HD AI Active: '\(imported.mask.name)'"
             } else {
                 statusBanner = "Applied '\(imported.mask.name)' (AR Mask mode)"
             }
@@ -240,7 +240,7 @@ public final class StudioAppState: ObservableObject {
             metalEngine?.registerCustomMaskTexture(id: upgraded.id.uuidString, cgImage: cg)
         }
         if upgraded.hasNeuralEmbedding {
-            statusBanner = "InSwapper-128 Neural AI: '\(upgraded.name)'"
+            statusBanner = "HyperSwap-256 HD AI: '\(upgraded.name)'"
         }
     }
 

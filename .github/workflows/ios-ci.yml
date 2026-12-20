@@ -1,4 +1,4 @@
-name: Fast iOS Build (AI Face Effects Studio + CoreML Neural InSwapper)
+name: Fast iOS Build (AI Face Effects Studio + CoreML HyperSwap-256)
 
 on:
   push:
@@ -27,12 +27,12 @@ jobs:
           python3 scripts/check_models.py
           python3 scripts/check_licenses.py
 
-      - name: Cache Compiled CoreML Neural Models (ArcFaceLatent + InSwapper128)
+      - name: Cache Compiled CoreML Neural Models (ArcFaceEmbedder + HyperSwap256)
         id: coreml-cache
         uses: actions/cache@v6
         with:
           path: build/CompiledModels
-          key: coreml-ane-inswapper-v5-${{ hashFiles('scripts/build_coreml_models.py') }}
+          key: coreml-hyperswap256-v1-${{ hashFiles('scripts/build_coreml_models.py') }}
 
       - name: Set up Python 3.11 for CoreML Conversion (only on cache miss)
         if: steps.coreml-cache.outputs.cache-hit != 'true'
@@ -72,10 +72,10 @@ jobs:
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AIFaceEffectsStudio.app"
           test -d "$APP_PATH"
-          test -d "build/CompiledModels/ArcFaceLatent.mlmodelc"
-          test -d "build/CompiledModels/InSwapper128.mlmodelc"
-          cp -R "build/CompiledModels/ArcFaceLatent.mlmodelc" "$APP_PATH/"
-          cp -R "build/CompiledModels/InSwapper128.mlmodelc" "$APP_PATH/"
+          test -d "build/CompiledModels/ArcFaceEmbedder.mlmodelc"
+          test -d "build/CompiledModels/HyperSwap256.mlmodelc"
+          cp -R "build/CompiledModels/ArcFaceEmbedder.mlmodelc" "$APP_PATH/"
+          cp -R "build/CompiledModels/HyperSwap256.mlmodelc" "$APP_PATH/"
           rm -rf build/Payload
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/

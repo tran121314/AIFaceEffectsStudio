@@ -70,7 +70,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private let maskGenerator = ProceduralMaskTextureGenerator()
     private let occlusionHandler = OcclusionHandler()
 
-    private var reusableNeuralTex128: MTLTexture?
+    private var reusableNeuralTex256: MTLTexture?
     private var maskTextureCache: [String: MTLTexture] = [:]
     private let cacheLock = NSLock()
     private let startTime = CFAbsoluteTimeGetCurrent()
@@ -140,10 +140,14 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         )
 
         var activeNeuralTexture: MTLTexture?
+        var precomputedPatchMatrix: AffineMatrix2x3?
         if let patch = snapshot.neuralPatch,
            snapshot.configuration.avatarEffect == .customCharacterMask,
            snapshot.configuration.activeCustomMask?.id == patch.maskID {
-            activeNeuralTexture = uploadNeuralPatch128(patch.rgbaBytes)
+            activeNeuralTexture = uploadNeuralPatch256(patch.rgbaBytes, width: patch.width, height: patch.height)
+            if patch.sourcePixelBuffer != nil {
+                precomputedPatchMatrix = patch.matrix256
+            }
         }
 
         guard encodeRenderPasses(
@@ -154,6 +158,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             configuration: snapshot.configuration,
             customMaskCGImage: snapshot.customMaskCGImage,
             neuralSwapTexture: activeNeuralTexture,
+            neuralPatchMatrix: precomputedPatchMatrix,
             aspectScale: aspectScale
         ) else {
             completion?(0, false)
@@ -183,12 +188,14 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         }
 
         var offscreenNeuralTex: MTLTexture?
+        var offscreenPatchMatrix: AffineMatrix2x3?
         if configuration.avatarEffect == .customCharacterMask,
            let mask = configuration.activeCustomMask,
            mask.hasNeuralEmbedding,
            let primaryFace = faces.first,
            let swapped = neuralEngine?.swapFaceSync(cgImage: srcCG, face: primaryFace, mask: mask) {
-            offscreenNeuralTex = uploadNeuralPatch128(swapped.rgba128)
+            offscreenNeuralTex = uploadNeuralPatch256(swapped.rgba256, width: 256, height: 256)
+            offscreenPatchMatrix = swapped.matrix256
         }
 
         let width = sourceTexture.width
@@ -221,6 +228,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             configuration: configuration,
             customMaskCGImage: customMaskCGImage,
             neuralSwapTexture: offscreenNeuralTex,
+            neuralPatchMatrix: offscreenPatchMatrix,
             aspectScale: SIMD2<Float>(1.0, 1.0)
         ) else {
             return nil
@@ -241,6 +249,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
         configuration: StudioEffectConfiguration,
         customMaskCGImage: CGImage?,
         neuralSwapTexture: MTLTexture?,
+        neuralPatchMatrix: AffineMatrix2x3?,
         aspectScale: SIMD2<Float>
     ) -> Bool {
         guard let postFXPipeline,
@@ -279,37 +288,47 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             return true
         }
 
-        // Pass 2A: True Neural AI InSwapper-128 GPU Reprojection Pass (60 FPS locked to live 5-point Umeyama pose!)
+        // Pass 2A: Frame-Synchronized HyperSwap-256 GPU Reprojection Pass
         if configuration.avatarEffect == .customCharacterMask,
            let neuralTex = neuralSwapTexture,
            let neuralSwapPipeline,
-           let primaryFace,
-           let liveKps5 = umeyamaAligner.extractFiveKeypoints(
-               from: primaryFace,
-               imageWidth: sourceTexture.width,
-               imageHeight: sourceTexture.height
-           ) {
-            let rawM128 = umeyamaAligner.estimateSimilarity(source5: liveKps5, targetSize: 128)
-            let liveM128 = (primaryFace.timestamp > 0)
-                ? umeyamaStabilizer.stabilize(rawM128, timestamp: primaryFace.timestamp)
-                : rawM128
-            let rows = liveM128.normalizedShaderRows(
+           let primaryFace {
+            let liveM256: AffineMatrix2x3
+            if let neuralPatchMatrix {
+                liveM256 = neuralPatchMatrix
+            } else if let liveKps5 = umeyamaAligner.extractFiveKeypoints(
+                from: primaryFace,
+                imageWidth: sourceTexture.width,
+                imageHeight: sourceTexture.height
+            ) {
+                let rawM256 = umeyamaAligner.estimateSimilarity(source5: liveKps5, targetSize: 256)
+                liveM256 = (primaryFace.timestamp > 0)
+                    ? umeyamaStabilizer.stabilize(rawM256, timestamp: primaryFace.timestamp)
+                    : rawM256
+            } else {
+                encoder.endEncoding()
+                return true
+            }
+
+            let patchDim = Float(neuralTex.width)
+            let rows = liveM256.normalizedShaderRows(
                 cameraWidth: sourceTexture.width,
                 cameraHeight: sourceTexture.height,
-                patchSize: 128.0
+                patchSize: patchDim
             )
             // Inverse mapping: patchUV [0..1] -> camUV [0..1]
-            let invM = liveM128.inverted
+            let invM = liveM256.inverted
             let invW = 1.0 / Float(max(sourceTexture.width, 1))
             let invH = 1.0 / Float(max(sourceTexture.height, 1))
-            let invRow0 = SIMD4<Float>(invM.m00 * 128.0 * invW, invM.m01 * 128.0 * invW, invM.tx * invW, 0)
-            let invRow1 = SIMD4<Float>(invM.m10 * 128.0 * invH, invM.m11 * 128.0 * invH, invM.ty * invH, 0)
+            let invRow0 = SIMD4<Float>(invM.m00 * patchDim * invW, invM.m01 * patchDim * invW, invM.tx * invW, 0)
+            let invRow1 = SIMD4<Float>(invM.m10 * patchDim * invH, invM.m11 * patchDim * invH, invM.ty * invH, 0)
 
             let hull16Opt = umeyamaAligner.extractLiveHull16InPatchUV(
                 from: primaryFace,
                 imageWidth: sourceTexture.width,
                 imageHeight: sourceTexture.height,
-                forwardMatrix128: liveM128
+                forwardMatrix: liveM256,
+                patchSize: patchDim
             )
             let hullPoints: [SIMD2<Float>] = hull16Opt ?? Array(repeating: SIMD2<Float>(0.5, 0.5), count: 16)
 
@@ -321,7 +340,7 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 invAffineRow1: invRow1,
                 opacity: custom?.opacity ?? 1.0,
                 colorMatchStrength: custom?.colorMatchStrength ?? 0.45,
-                sharpness: 0.42,
+                sharpness: 0.35,
                 featherRadius: custom?.featherRadius ?? 0.16,
                 hasLiveHull: hull16Opt != nil ? 1 : 0
             )
@@ -407,27 +426,27 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     private func allocateReusableNeuralTexture() {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
-            width: 128,
-            height: 128,
+            width: 256,
+            height: 256,
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        reusableNeuralTex128 = device.makeTexture(descriptor: desc)
+        reusableNeuralTex256 = device.makeTexture(descriptor: desc)
     }
 
-    private func uploadNeuralPatch128(_ rgbaBytes: [UInt8]) -> MTLTexture? {
-        guard rgbaBytes.count == 128 * 128 * 4 else { return nil }
-        if reusableNeuralTex128 == nil {
+    private func uploadNeuralPatch256(_ rgbaBytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
+        guard width == 256, height == 256, rgbaBytes.count == width * height * 4 else { return nil }
+        if reusableNeuralTex256 == nil {
             allocateReusableNeuralTexture()
         }
-        guard let tex = reusableNeuralTex128 else { return nil }
+        guard let tex = reusableNeuralTex256 else { return nil }
         rgbaBytes.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 tex.replace(
-                    region: MTLRegionMake2D(0, 0, 128, 128),
+                    region: MTLRegionMake2D(0, 0, width, height),
                     mipmapLevel: 0,
                     withBytes: base,
-                    bytesPerRow: 128 * 4
+                    bytesPerRow: width * 4
                 )
             }
         }

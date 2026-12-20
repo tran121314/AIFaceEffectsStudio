@@ -148,13 +148,14 @@ public struct UmeyamaAligner: Sendable {
         return nil
     }
 
-    /// Extracts a 16-vertex live anatomical jawline + forehead polygon mapped into canonical [0..1] InSwapper patchUV space.
+    /// Extracts a 16-vertex live anatomical jawline + forehead polygon mapped into canonical [0..1] patchUV space.
     /// Guarantees the swapped face clips tightly along the user's real live jaw contour and never bulges into the background.
     public func extractLiveHull16InPatchUV(
         from face: TrackedFace,
         imageWidth: Int,
         imageHeight: Int,
-        forwardMatrix128: AffineMatrix2x3
+        forwardMatrix: AffineMatrix2x3,
+        patchSize: Float = 256.0
     ) -> [SIMD2<Float>]? {
         let lm = face.landmarks
         guard lm.faceContour.count >= 5, lm.leftEye.count >= 3, lm.rightEye.count >= 3 else {
@@ -163,7 +164,7 @@ public struct UmeyamaAligner: Sendable {
         let w = Float(max(imageWidth, 1))
         let h = Float(max(imageHeight, 1))
         let imgScale = SIMD2<Float>(w, h)
-        let inv128: Float = 1.0 / 128.0
+        let invP: Float = 1.0 / max(patchSize, 1.0)
 
         let cA = centroid(lm.leftEye)
         let cB = centroid(lm.rightEye)
@@ -189,7 +190,7 @@ public struct UmeyamaAligner: Sendable {
             let i1 = min(i0 + 1, rawContour.count - 1)
             let frac = t - Float(i0)
             let ptNorm = rawContour[i0] + (rawContour[i1] - rawContour[i0]) * frac
-            jaw12.append(forwardMatrix128.apply(ptNorm * imgScale) * inv128)
+            jaw12.append(forwardMatrix.apply(ptNorm * imgScale) * invP)
         }
 
         // 4 forehead arc points from right temple over eyebrows back to left temple
@@ -205,7 +206,7 @@ public struct UmeyamaAligner: Sendable {
         for k in 1...4 {
             let ang = Float.pi * (Float(k) / 5.0)
             let ptNorm = templeMid + (templeRight - templeMid) * cos(ang) - downVec * (foreheadLift * sin(ang))
-            hull16.append(forwardMatrix128.apply(ptNorm * imgScale) * inv128)
+            hull16.append(forwardMatrix.apply(ptNorm * imgScale) * invP)
         }
         return hull16.count == 16 ? hull16 : nil
     }
@@ -213,7 +214,13 @@ public struct UmeyamaAligner: Sendable {
     /// Closed-form proper 2D Umeyama Similarity Transform (`det > 0`, exact match with `skimage.transform.SimilarityTransform`).
     public func estimateSimilarity(source5: [SIMD2<Float>], targetSize: Int) -> AffineMatrix2x3 {
         guard source5.count == 5 else { return .identity }
-        let dst5 = (targetSize == 112) ? Self.arcfaceDst112 : Self.inswapperDst128
+        let dst5: [SIMD2<Float>]
+        if targetSize == 112 {
+            dst5 = Self.arcfaceDst112
+        } else {
+            let scale = Float(targetSize) / 128.0
+            dst5 = Self.inswapperDst128.map { $0 * scale }
+        }
 
         let srcMean = centroid(source5)
         let dstMean = centroid(dst5)

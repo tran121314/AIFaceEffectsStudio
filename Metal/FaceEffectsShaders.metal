@@ -92,7 +92,7 @@ static inline float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-// 16-tap Catmull-Rom Bicubic interpolation eliminating 128x128 bilinear pixel grid artifacts
+// 16-tap Catmull-Rom Bicubic interpolation for 256x256 RGBA (RGB + Neural Occlusion Mask)
 static inline float4 catmullRomWeights(float t) {
     float t2 = t * t;
     float t3 = t2 * t;
@@ -104,24 +104,24 @@ static inline float4 catmullRomWeights(float t) {
     );
 }
 
-static inline float3 sampleCatmullRom128(texture2d<float> tex, float2 uv) {
+static inline float4 sampleCatmullRom256(texture2d<float> tex, float2 uv) {
     constexpr sampler sNearest(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-    constexpr float2 texSize = float2(128.0, 128.0);
-    constexpr float2 invSize = float2(1.0 / 128.0, 1.0 / 128.0);
+    constexpr float2 texSize = float2(256.0, 256.0);
+    constexpr float2 invSize = float2(1.0 / 256.0, 1.0 / 256.0);
     float2 pos = uv * texSize - 0.5;
     float2 base = floor(pos);
     float2 frac = pos - base;
     float4 wx = catmullRomWeights(frac.x);
     float4 wy = catmullRomWeights(frac.y);
 
-    float3 sum = float3(0.0);
+    float4 sum = float4(0.0);
     for (int j = -1; j <= 2; ++j) {
         float vCoord = (base.y + float(j) + 0.5) * invSize.y;
-        float3 rowSum =
-            tex.sample(sNearest, float2((base.x - 0.5) * invSize.x, vCoord)).rgb * wx.x +
-            tex.sample(sNearest, float2((base.x + 0.5) * invSize.x, vCoord)).rgb * wx.y +
-            tex.sample(sNearest, float2((base.x + 1.5) * invSize.x, vCoord)).rgb * wx.z +
-            tex.sample(sNearest, float2((base.x + 2.5) * invSize.x, vCoord)).rgb * wx.w;
+        float4 rowSum =
+            tex.sample(sNearest, float2((base.x - 0.5) * invSize.x, vCoord)) * wx.x +
+            tex.sample(sNearest, float2((base.x + 0.5) * invSize.x, vCoord)) * wx.y +
+            tex.sample(sNearest, float2((base.x + 1.5) * invSize.x, vCoord)) * wx.z +
+            tex.sample(sNearest, float2((base.x + 2.5) * invSize.x, vCoord)) * wx.w;
         sum += rowSum * wy[j + 1];
     }
     return clamp(sum, 0.0, 1.0);
@@ -240,89 +240,86 @@ fragment float4 neural_swap_composite_fragment(
         dot(u.affineRow1.xy, camUV) + u.affineRow1.z
     );
 
-    if (patchUV.x < 0.04 || patchUV.x > 0.96 || patchUV.y < 0.04 || patchUV.y > 0.96) {
+    if (patchUV.x < 0.03 || patchUV.x > 0.97 || patchUV.y < 0.03 || patchUV.y > 0.97) {
         return float4(0.0);
     }
 
-    // 1. Tight Anatomical Face Mask: uses live 16-point jawline + brow polygon so cheeks NEVER bulge outside real jaw!
-    float faceMask;
+    // 1. Sample 256x256 HyperSwap RGBA (RGB = swapped face, A = built-in neural occlusion mask)
+    float4 neuralSample = sampleCatmullRom256(neuralTex, patchUV);
+    float neuralOccMask = smoothstep(0.06, 0.72, neuralSample.a);
+
+    // 2. Tight Anatomical Face Mask: live 16-point jawline + brow polygon + border fade
+    float hullMask;
     if (u.hasLiveHull != 0) {
         float sd = sdPolygon16(patchUV, hullPoints);
-        float featherW = clamp(u.featherRadius * 0.55, 0.045, 0.14);
-        faceMask = smoothstep(0.0, featherW, -sd);
+        float featherW = clamp(u.featherRadius * 0.50, 0.04, 0.13);
+        hullMask = smoothstep(0.0, featherW, -sd);
     } else {
-        float2 ellip = (patchUV - float2(0.50, 0.56)) / float2(0.33, 0.37);
-        faceMask = 1.0 - smoothstep(0.74, 1.0, length(ellip));
+        float2 ellip = (patchUV - float2(0.50, 0.56)) / float2(0.34, 0.38);
+        hullMask = 1.0 - smoothstep(0.72, 1.0, length(ellip));
     }
 
     float borderDist = min(min(patchUV.x, 1.0 - patchUV.x), min(patchUV.y, 1.0 - patchUV.y));
-    faceMask *= smoothstep(0.04, 0.13, borderDist);
+    float borderMask = smoothstep(0.03, 0.11, borderDist);
+    float faceMask = neuralOccMask * hullMask * borderMask;
     if (faceMask <= 0.002) {
         return float4(0.0);
     }
 
     constexpr sampler sLinear(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
-    // 2. Real-time Forehead Hair / Bangs Occlusion (XSeg-style dark hair preservation above eyebrows)
-    float3 liveExact = cameraTex.sample(sLinear, camUV).rgb;
-    float2 cheekL_UV = float2(
-        dot(u.invAffineRow0.xy, float2(0.36, 0.58)) + u.invAffineRow0.z,
-        dot(u.invAffineRow1.xy, float2(0.36, 0.58)) + u.invAffineRow1.z
-    );
-    float2 cheekR_UV = float2(
-        dot(u.invAffineRow0.xy, float2(0.64, 0.58)) + u.invAffineRow0.z,
-        dot(u.invAffineRow1.xy, float2(0.64, 0.58)) + u.invAffineRow1.z
-    );
-    float2 nose_UV = float2(
-        dot(u.invAffineRow0.xy, float2(0.50, 0.54)) + u.invAffineRow0.z,
-        dot(u.invAffineRow1.xy, float2(0.50, 0.54)) + u.invAffineRow1.z
-    );
-    float3 liveSkinRef = (
-        cameraTex.sample(sLinear, clamp(cheekL_UV, 0.01, 0.99)).rgb +
-        cameraTex.sample(sLinear, clamp(cheekR_UV, 0.01, 0.99)).rgb +
-        cameraTex.sample(sLinear, clamp(nose_UV,   0.01, 0.99)).rgb
-    ) / 3.0;
-
-    float foreheadBangsZone = smoothstep(0.38, 0.25, patchUV.y);
-    if (foreheadBangsZone > 0.01) {
-        float lumSkin = max(luminance(liveSkinRef), 0.14);
-        float lumHere = luminance(liveExact);
-        // Dark hair bangs have significantly lower luminance than the user's illuminated cheek skin
-        float notHair = smoothstep(lumSkin * 0.46, lumSkin * 0.72, lumHere);
-        faceMask *= mix(1.0, notHair, foreheadBangsZone);
-        if (faceMask <= 0.002) {
-            return float4(0.0);
-        }
-    }
-
-    // 3. Clean 16-Tap Catmull-Rom Bicubic Sampling + Edge-Only Luminance Crispness (ZERO sensor-noise dots!)
-    float3 bicubicRGB = sampleCatmullRom128(neuralTex, patchUV);
-    constexpr float step128 = 1.0 / 128.0;
+    // 3. Thresholded Luminance Crispness on 256x256 (sharpens eyes/lashes/lips without skin noise)
+    constexpr float step256 = 1.0 / 256.0;
     float3 blurNeural = (
-        neuralTex.sample(sLinear, patchUV + float2(-step128, -step128)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2( step128, -step128)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2(-step128,  step128)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2( step128,  step128)).rgb
+        neuralTex.sample(sLinear, patchUV + float2(-step256, -step256)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2( step256, -step256)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2(-step256,  step256)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2( step256,  step256)).rgb
     ) * 0.25;
-    float lumEdge = luminance(bicubicRGB) - luminance(blurNeural);
-    // Thresholded luminance detail: sharpens eyes/lashes/nostrils/lips while keeping skin 100% smooth & pore-noise-free
-    float edgeMask = smoothstep(0.012, 0.045, abs(lumEdge));
-    float3 rgb = clamp(bicubicRGB + lumEdge * edgeMask * u.sharpness, 0.0, 1.0);
+    float lumEdge = luminance(neuralSample.rgb) - luminance(blurNeural);
+    float edgeMask = smoothstep(0.010, 0.040, abs(lumEdge));
+    float3 rgb = clamp(neuralSample.rgb + lumEdge * edgeMask * u.sharpness, 0.0, 1.0);
 
-    // 4. 2-Zone Directional Left/Right Cheek Illumination & Skin-Tone Harmonization
+    // 4. 5-Point Interior Skin-Tone & Directional Lighting Harmonization (zero specular flicker)
     if (u.colorMatchStrength > 0.01) {
-        float3 liveLeftCheek  = cameraTex.sample(sLinear, clamp(cheekL_UV, 0.01, 0.99)).rgb;
-        float3 liveRightCheek = cameraTex.sample(sLinear, clamp(cheekR_UV, 0.01, 0.99)).rgb;
-        float3 neuLeftCheek   = neuralTex.sample(sLinear, float2(0.36, 0.58)).rgb;
-        float3 neuRightCheek  = neuralTex.sample(sLinear, float2(0.64, 0.58)).rgb;
+        constexpr float2 samplePts[5] = {
+            float2(0.36, 0.56), // left cheek
+            float2(0.64, 0.56), // right cheek
+            float2(0.50, 0.34), // forehead
+            float2(0.50, 0.48), // nose bridge
+            float2(0.50, 0.76)  // chin
+        };
 
-        float3 leftRatio  = clamp(liveLeftCheek  / max(neuLeftCheek,  float3(0.08)), float3(0.74), float3(1.34));
-        float3 rightRatio = clamp(liveRightCheek / max(neuRightCheek, float3(0.08)), float3(0.74), float3(1.34));
-        float lrBlend = smoothstep(0.32, 0.68, patchUV.x);
-        float3 directionalToneRatio = mix(leftRatio, rightRatio, lrBlend);
+        float3 liveSum = float3(0.0);
+        float3 neuSum  = float3(0.0);
+        float3 liveLeft = float3(0.0);
+        float3 liveRight = float3(0.0);
+        float3 neuLeft = float3(0.0);
+        float3 neuRight = float3(0.0);
 
-        float harmonizeWeight = mix(u.colorMatchStrength * 0.42, min(0.95, u.colorMatchStrength + 0.35), 1.0 - faceMask);
-        rgb = mix(rgb, clamp(rgb * directionalToneRatio, 0.0, 1.0), harmonizeWeight);
+        for (int i = 0; i < 5; ++i) {
+            float2 pUV = samplePts[i];
+            float2 cUV = clamp(float2(
+                dot(u.invAffineRow0.xy, pUV) + u.invAffineRow0.z,
+                dot(u.invAffineRow1.xy, pUV) + u.invAffineRow1.z
+            ), 0.01, 0.99);
+            float3 lc = cameraTex.sample(sLinear, cUV).rgb;
+            float3 nc = neuralTex.sample(sLinear, pUV).rgb;
+            liveSum += lc;
+            neuSum  += nc;
+            if (i == 0) { liveLeft = lc;  neuLeft = nc; }
+            if (i == 1) { liveRight = lc; neuRight = nc; }
+        }
+
+        float3 globalRatio = clamp((liveSum * 0.2) / max(neuSum * 0.2, float3(0.08)), float3(0.72), float3(1.38));
+        float3 leftRatio   = clamp(liveLeft  / max(neuLeft,  float3(0.08)), float3(0.76), float3(1.32));
+        float3 rightRatio  = clamp(liveRight / max(neuRight, float3(0.08)), float3(0.76), float3(1.32));
+        float lrBlend = smoothstep(0.30, 0.70, patchUV.x);
+        float3 directionalRatio = mix(leftRatio, rightRatio, lrBlend);
+        float3 toneRatio = mix(globalRatio, directionalRatio, 0.35);
+
+        float harmonizeWeight = mix(u.colorMatchStrength * 0.45, min(0.92, u.colorMatchStrength + 0.35), 1.0 - faceMask);
+        rgb = mix(rgb, clamp(rgb * toneRatio, 0.0, 1.0), harmonizeWeight);
     }
 
     return float4(rgb, clamp(faceMask * u.opacity, 0.0, 1.0));

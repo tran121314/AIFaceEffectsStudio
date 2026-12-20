@@ -11,12 +11,13 @@ public struct RenderFrameSnapshot: @unchecked Sendable {
 }
 
 /// High-throughput, lock-protected render bridge decoupling the 60 FPS MTKView render thread
-/// from SwiftUI @MainActor state updates, Vision landmark tracking, and CoreML ANE inference.
+/// from SwiftUI @MainActor state updates, Vision landmark tracking, and CoreML HyperSwap-256 GPU inference.
 public final class RealtimeRenderBridge: @unchecked Sendable {
     private let lock = NSLock()
 
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestFaces: [TrackedFace] = []
+    private var consecutiveEmptyFaceFrames: Int = 0
     private var configuration: StudioEffectConfiguration = .default
     private var customMaskCGImage: CGImage?
     private var latestNeuralPatch: NeuralSwappedPatch?
@@ -38,6 +39,14 @@ public final class RealtimeRenderBridge: @unchecked Sendable {
     public func updateTrackedFaces(_ faces: [TrackedFace]) {
         lock.lock()
         latestFaces = faces
+        if faces.isEmpty {
+            consecutiveEmptyFaceFrames += 1
+            if consecutiveEmptyFaceFrames >= 4 {
+                latestNeuralPatch = nil
+            }
+        } else {
+            consecutiveEmptyFaceFrames = 0
+        }
         lock.unlock()
     }
 
@@ -46,7 +55,7 @@ public final class RealtimeRenderBridge: @unchecked Sendable {
         let prevMaskID = configuration.activeCustomMask?.id
         configuration = config
         customMaskCGImage = customCGImage
-        if config.activeCustomMask?.id != prevMaskID {
+        if config.activeCustomMask?.id != prevMaskID || config.avatarEffect != .customCharacterMask {
             latestNeuralPatch = nil
         }
         lock.unlock()
@@ -54,7 +63,8 @@ public final class RealtimeRenderBridge: @unchecked Sendable {
 
     public func updateNeuralPatch(_ patch: NeuralSwappedPatch) {
         lock.lock()
-        if configuration.activeCustomMask?.id == patch.maskID {
+        if configuration.avatarEffect == .customCharacterMask,
+           configuration.activeCustomMask?.id == patch.maskID {
             latestNeuralPatch = patch
             lastNeuralMs = patch.inferenceTimeMs
         }
@@ -67,9 +77,34 @@ public final class RealtimeRenderBridge: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func currentConfiguration() -> StudioEffectConfiguration {
+        lock.lock()
+        defer { lock.unlock() }
+        return configuration
+    }
+
     public func snapshot() -> RenderFrameSnapshot {
         lock.lock()
         defer { lock.unlock() }
+
+        // Frame-synchronized mode: when Neural AI swap is active and a fresh patch is available,
+        // pair the exact source camera frame + face pose with its 256x256 neural output so
+        // blinking, smiling, talking, and rapid head turns NEVER desync or ghost.
+        if configuration.avatarEffect == .customCharacterMask,
+           configuration.activeCustomMask?.hasNeuralEmbedding == true,
+           let patch = latestNeuralPatch,
+           patch.maskID == configuration.activeCustomMask?.id,
+           let syncedBuffer = patch.sourcePixelBuffer,
+           let syncedFace = patch.liveFace {
+            return RenderFrameSnapshot(
+                pixelBuffer: syncedBuffer,
+                faces: [syncedFace],
+                configuration: configuration,
+                customMaskCGImage: customMaskCGImage,
+                neuralPatch: patch
+            )
+        }
+
         return RenderFrameSnapshot(
             pixelBuffer: latestPixelBuffer,
             faces: latestFaces,
