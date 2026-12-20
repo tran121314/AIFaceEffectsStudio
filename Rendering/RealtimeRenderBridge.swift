@@ -87,24 +87,10 @@ public final class RealtimeRenderBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        // Frame-synchronized mode: when Neural AI swap is active and a fresh patch is available,
-        // pair the exact source camera frame + face pose with its 256x256 neural output so
-        // blinking, smiling, talking, and rapid head turns NEVER desync or ghost.
-        if configuration.avatarEffect == .customCharacterMask,
-           configuration.activeCustomMask?.hasNeuralEmbedding == true,
-           let patch = latestNeuralPatch,
-           patch.maskID == configuration.activeCustomMask?.id,
-           let syncedBuffer = patch.sourcePixelBuffer,
-           let syncedFace = patch.liveFace {
-            return RenderFrameSnapshot(
-                pixelBuffer: syncedBuffer,
-                faces: [syncedFace],
-                configuration: configuration,
-                customMaskCGImage: customMaskCGImage,
-                neuralPatch: patch
-            )
-        }
-
+        // Always return the fresh live 60 FPS camera buffer & live faces so the preview NEVER
+        // stalls into a slideshow or starves AVCaptureSession's CVPixelBuffer pool!
+        // `MetalRenderingEngine` reprojects `latestNeuralPatch` onto the live One-Euro-stabilized
+        // 5-point Umeyama matrix every single frame for butter-smooth 60 FPS tracking.
         return RenderFrameSnapshot(
             pixelBuffer: latestPixelBuffer,
             faces: latestFaces,

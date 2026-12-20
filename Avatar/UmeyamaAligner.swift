@@ -503,10 +503,10 @@ public struct UmeyamaAligner: Sendable {
 /// directly with One-Euro Filters to eliminate sub-pixel landmark shimmer during live 60 FPS rendering.
 public final class UmeyamaMatrixStabilizer: @unchecked Sendable {
     private let lock = NSLock()
-    private let filterA = OneEuroFilter1D(minCutoff: 1.5, beta: 0.06, dCutoff: 1.0)
-    private let filterB = OneEuroFilter1D(minCutoff: 1.5, beta: 0.06, dCutoff: 1.0)
-    private let filterTX = OneEuroFilter1D(minCutoff: 1.4, beta: 0.05, dCutoff: 1.0)
-    private let filterTY = OneEuroFilter1D(minCutoff: 1.4, beta: 0.05, dCutoff: 1.0)
+    private let filterA = OneEuroFilter1D(minCutoff: 1.8, beta: 0.45, dCutoff: 1.0)
+    private let filterB = OneEuroFilter1D(minCutoff: 1.8, beta: 0.45, dCutoff: 1.0)
+    private let filterTX = OneEuroFilter1D(minCutoff: 1.6, beta: 0.06, dCutoff: 1.0)
+    private let filterTY = OneEuroFilter1D(minCutoff: 1.6, beta: 0.06, dCutoff: 1.0)
 
     public init() {}
 

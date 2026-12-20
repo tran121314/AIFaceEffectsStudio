@@ -77,7 +77,11 @@ public final class FaceTrackingCoordinator: @unchecked Sendable {
             let stabilized: [TrackedFace]
             if let primary = rawFaces.first {
                 var list = rawFaces
-                list[0] = self.stabilizer.stabilize(primary)
+                var smoothedPrimary = self.stabilizer.stabilize(primary)
+                // Keep raw co-registered 76 landmarks for zero out-of-phase skew during fast blinks/smiles;
+                // rigid 4-DOF similarity smoothing is performed by `UmeyamaMatrixStabilizer` in MetalRenderingEngine.
+                smoothedPrimary.landmarks = primary.landmarks
+                list[0] = smoothedPrimary
                 stabilized = list
             } else {
                 stabilized = []

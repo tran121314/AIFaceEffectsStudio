@@ -99,12 +99,17 @@ public final class MetalRenderingEngine: @unchecked Sendable {
     public func handleMemoryWarning() {
         texturePool.purgeAll()
         maskGenerator.clearCache()
+        umeyamaStabilizer.reset()
         cacheLock.lock()
         maskTextureCache.removeAll()
         cacheLock.unlock()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
+    }
+
+    public func resetStabilizer() {
+        umeyamaStabilizer.reset()
     }
 
     public func registerCustomMaskTexture(id: String, cgImage: CGImage) {
@@ -295,13 +300,14 @@ public final class MetalRenderingEngine: @unchecked Sendable {
             return true
         }
 
-        // Pass 2A: Frame-Synchronized HyperSwap-256 GPU Reprojection Pass
+        // Pass 2A: Live-Stabilized 60 FPS HyperSwap-256 GPU Reprojection Pass
         if configuration.avatarEffect == .customCharacterMask,
            let neuralTex = neuralSwapTexture,
            let neuralSwapPipeline,
            let primaryFace {
             let liveM256: AffineMatrix2x3
             if let neuralPatchMatrix {
+                // Only used during synchronous offline Photo/Video export
                 liveM256 = neuralPatchMatrix
             } else if let liveKps5 = umeyamaAligner.extractFiveKeypoints(
                 from: primaryFace,
@@ -323,22 +329,13 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 cameraHeight: sourceTexture.height,
                 patchSize: patchDim
             )
-            // Inverse mapping: patchUV [0..1] -> camUV [0..1]
             let invM = liveM256.inverted
             let invW = 1.0 / Float(max(sourceTexture.width, 1))
             let invH = 1.0 / Float(max(sourceTexture.height, 1))
             let invRow0 = SIMD4<Float>(invM.m00 * patchDim * invW, invM.m01 * patchDim * invW, invM.tx * invW, 0)
             let invRow1 = SIMD4<Float>(invM.m10 * patchDim * invH, invM.m11 * patchDim * invH, invM.ty * invH, 0)
 
-            let hull16Opt = umeyamaAligner.extractLiveHull16InPatchUV(
-                from: primaryFace,
-                imageWidth: sourceTexture.width,
-                imageHeight: sourceTexture.height,
-                forwardMatrix: liveM256,
-                patchSize: patchDim
-            )
-            let hullPoints: [SIMD2<Float>] = hull16Opt ?? Array(repeating: SIMD2<Float>(0.5, 0.5), count: 16)
-
+            let hullPoints = Array(repeating: SIMD2<Float>(0.5, 0.5), count: 16)
             let custom = configuration.activeCustomMask
             var neuralUniforms = NeuralSwapUniformsGPU(
                 affineRow0: rows.0,
@@ -346,10 +343,10 @@ public final class MetalRenderingEngine: @unchecked Sendable {
                 invAffineRow0: invRow0,
                 invAffineRow1: invRow1,
                 opacity: custom?.opacity ?? 1.0,
-                colorMatchStrength: custom?.colorMatchStrength ?? 0.45,
-                sharpness: 0.35,
+                colorMatchStrength: custom?.colorMatchStrength ?? 0.55,
+                sharpness: 0.68,
                 featherRadius: custom?.featherRadius ?? 0.16,
-                hasLiveHull: hull16Opt != nil ? 1 : 0
+                hasLiveHull: 0
             )
 
             encoder.setRenderPipelineState(neuralSwapPipeline)

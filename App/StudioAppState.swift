@@ -110,6 +110,7 @@ public final class StudioAppState: ObservableObject {
     private func wirePipelines() {
         cameraCoordinator.onCameraSwitched = { [weak self] _ in
             self?.trackingCoordinator.resetStabilizer()
+            self?.metalEngine?.resetStabilizer()
             self?.renderBridge.clearNeuralPatch()
         }
 

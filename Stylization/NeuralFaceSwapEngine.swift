@@ -42,6 +42,14 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
     }
 }
 
+public enum NeuralComputePreference: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto (ANE + GPU)"
+    case neuralEngine = "Neural Engine (.cpuAndNeuralEngine)"
+    case metalGPU = "Metal GPU (.cpuAndGPU)"
+
+    public var id: String { rawValue }
+}
+
 /// Native Apple CoreML HyperSwap-256 Engine with independent single-flight loading for
 /// `ArcFaceEmbedder` (83 MB), `HyperConditioner` (30 MB INT8), and `HyperSwap256` (162 MB INT8/FP16 pure-4D ANE).
 public final class NeuralFaceSwapEngine: @unchecked Sendable {
@@ -69,9 +77,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     /// Optional zero-copy Metal GPU 256x256 affine cropper wired by `MetalRenderingEngine`.
     public var gpuWarpCropper: (@Sendable (CVPixelBuffer, AffineMatrix2x3, CVPixelBuffer) -> Bool)?
 
-    /// Default `false` -> `.all` (Apple AOT ANE + Metal GPU hybrid, fast startup & low RAM).
-    /// Set `true` in Settings to force `.cpuAndGPU` (dedicated Metal MPSGraph GPU).
-    public var preferMetalGPU: Bool = false
+    public var computePreference: NeuralComputePreference = .neuralEngine
+    public var preferMetalGPU: Bool {
+        get { computePreference == .metalGPU }
+        set { computePreference = newValue ? .metalGPU : .neuralEngine }
+    }
     public private(set) var isArcFaceReady: Bool = false
     public private(set) var isReady: Bool = false
     public private(set) var loadStatusMessage: String = "Loading CoreML models..."
@@ -111,7 +121,11 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
 
     private func makeHyperSwapConfiguration() -> MLModelConfiguration {
         let config = MLModelConfiguration()
-        config.computeUnits = preferMetalGPU ? .cpuAndGPU : .all
+        switch computePreference {
+        case .auto:         config.computeUnits = .all
+        case .neuralEngine: config.computeUnits = .cpuAndNeuralEngine
+        case .metalGPU:     config.computeUnits = .cpuAndGPU
+        }
         config.allowLowPrecisionAccumulationOnGPU = true
         return config
     }
@@ -235,7 +249,12 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             return false
         }
 
-        let modeLabel = preferMetalGPU ? "Metal GPU" : "ANE+GPU"
+        let modeLabel: String
+        switch computePreference {
+        case .auto:         modeLabel = "ANE+GPU"
+        case .neuralEngine: modeLabel = "ANE"
+        case .metalGPU:     modeLabel = "Metal GPU"
+        }
         do {
             let loadedCond = try MLModel(contentsOf: condURL, configuration: makeArcFaceConfiguration())
             let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
@@ -353,6 +372,32 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         let colorStrength = mask.colorMatchStrength
         let gpuCropper = gpuWarpCropper
 
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // Crop synchronously into our owned IOSurface 256x256 buffer BEFORE dispatching async,
+        // so we NEVER retain the live camera CVPixelBuffer (zero camera buffer-pool starvation / lag!).
+        guard let existing = self.reusableCrop256 ?? Self.makeIOSurfaceBGRA256() else {
+            lock.lock(); isBusy = false; lock.unlock()
+            return
+        }
+        self.reusableCrop256 = existing
+        let croppedOK: Bool
+        if let gpuCropper, gpuCropper(pixelBuffer, m256, existing) {
+            croppedOK = true
+        } else if self.aligner.warpCropToPixelBuffer(
+            from: pixelBuffer,
+            forwardMatrix: m256,
+            outputSize: Self.patchSize,
+            reusableOutput: existing
+        ) != nil {
+            croppedOK = true
+        } else {
+            croppedOK = false
+        }
+        guard croppedOK else {
+            lock.lock(); isBusy = false; lock.unlock()
+            return
+        }
+
         inferenceQueue.async { [weak self] in
             guard let self else { return }
             defer {
@@ -361,28 +406,8 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 self.lock.unlock()
             }
 
-            let t0 = CFAbsoluteTimeGetCurrent()
-            let crop256: CVPixelBuffer
-            if let existing = self.reusableCrop256 ?? Self.makeIOSurfaceBGRA256() {
-                self.reusableCrop256 = existing
-                if let gpuCropper, gpuCropper(pixelBuffer, m256, existing) {
-                    crop256 = existing
-                } else if let cpuCropped = self.aligner.warpCropToPixelBuffer(
-                    from: pixelBuffer,
-                    forwardMatrix: m256,
-                    outputSize: Self.patchSize,
-                    reusableOutput: existing
-                ) {
-                    crop256 = cpuCropped
-                } else {
-                    return
-                }
-            } else {
-                return
-            }
-
             guard let rgba = self.runHyperSwapLocked(
-                crop256: crop256,
+                crop256: existing,
                 maskID: mask.id,
                 latent512: mask.sourceLatent512,
                 colorMatchStrength: colorStrength
@@ -396,8 +421,8 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
                 rgbaBytes: rgba,
                 inferenceTimeMs: elapsedMs,
                 maskID: mask.id,
-                sourcePixelBuffer: pixelBuffer,
-                liveFace: liveFace,
+                sourcePixelBuffer: nil,
+                liveFace: nil,
                 matrix256: m256,
                 captureTimestamp: liveFace.timestamp
             ))

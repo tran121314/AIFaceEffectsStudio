@@ -266,96 +266,36 @@ fragment float4 neural_swap_composite_fragment(
         return float4(0.0);
     }
 
-    // 1. Sample 256x256 HyperSwap RGBA (RGB = swapped face, A = built-in neural occlusion mask)
+    // 1. Sample 256x256 HyperSwap RGBA (RGB = ALREADY mask-blended face, A = learned neural occlusion mask).
+    //    CRITICAL: Do NOT re-multiply by smoothstep(0.06, 0.72, a) or clip with jittery Vision polygon hull,
+    //    because double-masking (a^2) ghosts the face to ~50% similarity and polygon clipping makes cheeks wobble!
     float4 neuralSample = sampleCatmullRom256(neuralTex, patchUV);
-    float neuralOccMask = smoothstep(0.06, 0.72, neuralSample.a);
-
-    // 2. Tight Anatomical Face Mask: live 16-point jawline + brow polygon + border fade
-    float hullMask;
-    if (u.hasLiveHull != 0) {
-        float sd = sdPolygon16(patchUV, hullPoints);
-        float featherW = clamp(u.featherRadius * 0.50, 0.04, 0.13);
-        hullMask = smoothstep(0.0, featherW, -sd);
-    } else {
-        float2 ellip = (patchUV - float2(0.50, 0.56)) / float2(0.34, 0.38);
-        hullMask = 1.0 - smoothstep(0.72, 1.0, length(ellip));
-    }
-
+    float neuralOccMask = smoothstep(0.02, 0.28, neuralSample.a);
     float borderDist = min(min(patchUV.x, 1.0 - patchUV.x), min(patchUV.y, 1.0 - patchUV.y));
-    float borderMask = smoothstep(0.03, 0.11, borderDist);
-    float faceMask = neuralOccMask * hullMask * borderMask;
-    if (faceMask <= 0.002) {
+    float borderMask = smoothstep(0.025, 0.10, borderDist);
+    float faceMask = neuralOccMask * borderMask;
+    if (faceMask <= 0.004) {
         return float4(0.0);
     }
 
     constexpr sampler sLinear(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
-    // 3. Thresholded Luminance Crispness on 256x256 (sharpens eyes/lashes/lips without skin noise)
+    // 2. Clean 256x256 Adaptive Unsharp Mask (CAS-style): sharpens eyes, iris, brows, nostrils & lips
     constexpr float step256 = 1.0 / 256.0;
     float3 blurNeural = (
-        neuralTex.sample(sLinear, patchUV + float2(-step256, -step256)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2( step256, -step256)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2(-step256,  step256)).rgb +
-        neuralTex.sample(sLinear, patchUV + float2( step256,  step256)).rgb
+        neuralTex.sample(sLinear, patchUV + float2(-step256, 0.0)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2( step256, 0.0)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2(0.0, -step256)).rgb +
+        neuralTex.sample(sLinear, patchUV + float2(0.0,  step256)).rgb
     ) * 0.25;
-    float lumEdge = luminance(neuralSample.rgb) - luminance(blurNeural);
-    float edgeMask = smoothstep(0.010, 0.040, abs(lumEdge));
-    float3 rgb = clamp(neuralSample.rgb + lumEdge * edgeMask * u.sharpness, 0.0, 1.0);
+    float3 detail = neuralSample.rgb - blurNeural;
+    float detailLum = abs(luminance(detail));
+    // Soft coring suppresses flat-skin ringing while boosting crisp facial features cleanly
+    float detailWeight = smoothstep(0.006, 0.028, detailLum) * u.sharpness;
+    float3 rgb = clamp(neuralSample.rgb + detail * detailWeight, 0.0, 1.0);
 
-    // 4. 5-Point Interior Skin-Tone & Directional Lighting Harmonization (zero specular flicker)
-    if (u.colorMatchStrength > 0.01) {
-        constexpr float2 samplePts[5] = {
-            float2(0.36, 0.56), // left cheek
-            float2(0.64, 0.56), // right cheek
-            float2(0.50, 0.34), // forehead
-            float2(0.50, 0.48), // nose bridge
-            float2(0.50, 0.76)  // chin
-        };
-
-        float3 liveSum = float3(0.0);
-        float3 neuSum  = float3(0.0);
-        float3 liveLeft = float3(0.0);
-        float3 liveRight = float3(0.0);
-        float3 neuLeft = float3(0.0);
-        float3 neuRight = float3(0.0);
-
-        for (int i = 0; i < 5; ++i) {
-            float2 pUV = samplePts[i];
-            float2 cUV = clamp(float2(
-                dot(u.invAffineRow0.xy, pUV) + u.invAffineRow0.z,
-                dot(u.invAffineRow1.xy, pUV) + u.invAffineRow1.z
-            ), 0.01, 0.99);
-            float3 lc = cameraTex.sample(sLinear, cUV).rgb;
-            float3 nc = neuralTex.sample(sLinear, pUV).rgb;
-            liveSum += lc;
-            neuSum  += nc;
-            if (i == 0) { liveLeft = lc;  neuLeft = nc; }
-            if (i == 1) { liveRight = lc; neuRight = nc; }
-        }
-
-        float3 globalRatio = clamp((liveSum * 0.2) / max(neuSum * 0.2, float3(0.08)), float3(0.72), float3(1.38));
-        float3 leftRatio   = clamp(liveLeft  / max(neuLeft,  float3(0.08)), float3(0.76), float3(1.32));
-        float3 rightRatio  = clamp(liveRight / max(neuRight, float3(0.08)), float3(0.76), float3(1.32));
-        float lrBlend = smoothstep(0.30, 0.70, patchUV.x);
-        float3 directionalRatio = mix(leftRatio, rightRatio, lrBlend);
-        float3 toneRatio = mix(globalRatio, directionalRatio, 0.35);
-
-        float harmonizeWeight = mix(u.colorMatchStrength * 0.45, min(0.92, u.colorMatchStrength + 0.35), 1.0 - faceMask);
-        rgb = mix(rgb, clamp(rgb * toneRatio, 0.0, 1.0), harmonizeWeight);
-    }
-
-    // 5. Subtle Live Camera Sensor Micro-Grain Fusion so 256x256 neural skin matches native iPhone lens grain
-    float2 camTexel = 1.0 / float2(max(cameraTex.get_width(), 1u), max(cameraTex.get_height(), 1u));
-    float3 liveExact = cameraTex.sample(sLinear, camUV).rgb;
-    float3 liveBlur = (
-        cameraTex.sample(sLinear, camUV + float2(-camTexel.x * 1.5, 0.0)).rgb +
-        cameraTex.sample(sLinear, camUV + float2( camTexel.x * 1.5, 0.0)).rgb +
-        cameraTex.sample(sLinear, camUV + float2(0.0, -camTexel.y * 1.5)).rgb +
-        cameraTex.sample(sLinear, camUV + float2(0.0,  camTexel.y * 1.5)).rgb
-    ) * 0.25;
-    float liveMicroGrain = clamp(luminance(liveExact) - luminance(liveBlur), -0.022, 0.022);
-    rgb = clamp(rgb + liveMicroGrain * 0.28 * faceMask, 0.0, 1.0);
-
+    // Note: Statistical Reinhard skin-tone & room-lighting transfer is already performed cleanly
+    // in NeuralFaceSwapEngine (mask > 0.62). Do NOT stack a second multiplicative color pass here.
     return float4(rgb, clamp(faceMask * u.opacity, 0.0, 1.0));
 }
 
