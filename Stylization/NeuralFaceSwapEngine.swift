@@ -4,10 +4,9 @@ import CoreVideo
 import CoreGraphics
 import simd
 
-/// Frame-synchronized 256x256 output packet produced by HyperSwap-1A-256 on Apple Metal GPU.
+/// Frame-synchronized 256x256 output packet produced by HyperSwap-1A-256 on Apple CoreML (ANE + Metal GPU).
 /// Pairs the exact source camera frame & 5-point Umeyama pose with the 256x256 RGBA neural patch
-/// (where Alpha carries HyperSwap's built-in neural face/hair/glasses occlusion mask) so there is
-/// zero pose/blink/mouth lag between camera and swapped face.
+/// (where Alpha carries HyperSwap's built-in neural face/hair/glasses occlusion mask).
 public struct NeuralSwappedPatch: @unchecked Sendable {
     public let width: Int
     public let height: Int
@@ -43,30 +42,34 @@ public struct NeuralSwappedPatch: @unchecked Sendable {
     }
 }
 
-/// Native Apple CoreML HyperSwap-256 Engine:
-/// - Uses `.cpuAndGPU` (FaceFusion's proven Apple Silicon MLProgram setting) so 1024-ch layers
-///   execute on Metal MPSGraph FP16 (~20-35ms) instead of falling back to CPU (3000ms).
-/// - Zero-allocation `MLPredictionOptions.outputBackings` reusing a persistent `[1, 4, 256, 256]` buffer.
-/// - Outputs full 256x256 RGB + built-in neural occlusion mask (4x pixel density vs 128x128).
+/// Native Apple CoreML HyperSwap-256 Engine with independent single-flight loading for
+/// `ArcFaceEmbedder` (83 MB, <0.4s load) and `HyperSwap256` (384 MB, loaded strictly once).
 public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public static let patchSize: Int = 256
 
     private let inferenceQueue = DispatchQueue(label: "com.aifaceeffects.neural.hyperswap256", qos: .userInteractive)
+    private let arcLoadQueue = DispatchQueue(label: "com.aifaceeffects.neural.arcloader", qos: .userInitiated)
+    private let swapLoadQueue = DispatchQueue(label: "com.aifaceeffects.neural.swaploader", qos: .userInitiated)
     private let aligner = UmeyamaAligner()
     private let modelManager: ModelManager
     private let lock = NSLock()
 
     private var arcFaceModel: MLModel?
     private var hyperSwapModel: MLModel?
+    private var isLoadingArcFace: Bool = false
+    private var isLoadingHyperSwap: Bool = false
     private var isBusy: Bool = false
     private var reusableCrop256: CVPixelBuffer?
 
     private var cachedLatentArray: MLMultiArray?
     private var cachedLatentMaskID: UUID?
 
-    public var preferMetalGPU: Bool = true
+    /// Default `false` -> `.all` (Apple AOT ANE + Metal GPU hybrid, fast startup & low RAM).
+    /// Set `true` in Settings to force `.cpuAndGPU` (dedicated Metal MPSGraph GPU).
+    public var preferMetalGPU: Bool = false
+    public private(set) var isArcFaceReady: Bool = false
     public private(set) var isReady: Bool = false
-    public private(set) var loadStatusMessage: String = "Compiling CoreML GPU Plan..."
+    public private(set) var loadStatusMessage: String = "Loading CoreML models..."
     public private(set) var lastInferenceError: String?
 
     public init(modelManager: ModelManager = .shared) {
@@ -74,9 +77,15 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         loadModelsAsync()
     }
 
-    private func makeOptimalConfiguration() -> MLModelConfiguration {
+    private func makeArcFaceConfiguration() -> MLModelConfiguration {
         let config = MLModelConfiguration()
-        // CRITICAL: .cpuAndGPU runs FP16 MLProgram on Apple Metal MPSGraph without ANE SRAM spill -> CPU fallback.
+        config.computeUnits = .all
+        config.allowLowPrecisionAccumulationOnGPU = true
+        return config
+    }
+
+    private func makeHyperSwapConfiguration() -> MLModelConfiguration {
+        let config = MLModelConfiguration()
         config.computeUnits = preferMetalGPU ? .cpuAndGPU : .all
         config.allowLowPrecisionAccumulationOnGPU = true
         return config
@@ -85,79 +94,160 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
     public func reloadModels() {
         lock.lock()
         isReady = false
+        isArcFaceReady = false
         arcFaceModel = nil
         hyperSwapModel = nil
-        loadStatusMessage = "Reloading HyperSwap-256 GPU Plan..."
+        isLoadingArcFace = false
+        isLoadingHyperSwap = false
+        loadStatusMessage = "Reloading CoreML models..."
         lock.unlock()
         loadModelsAsync()
     }
 
-    private func updateLoadedState(arc: MLModel?, swap: MLModel?, ready: Bool, message: String) {
-        lock.lock()
-        self.arcFaceModel = arc
-        self.hyperSwapModel = swap
-        self.isReady = ready
-        self.loadStatusMessage = message
-        lock.unlock()
-    }
-
     private func loadModelsAsync() {
-        let arcURL = modelManager.resolveCompiledModelURL(resourceName: "ArcFaceEmbedder")
-        let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256")
-
-        guard let arcURL, let swapURL else {
-            updateLoadedState(arc: nil, swap: nil, ready: false, message: "CoreML HyperSwap-256 models not found.")
-            return
+        arcLoadQueue.async { [weak self] in
+            _ = self?.loadArcFaceOnQueue()
         }
-
-        let config = makeOptimalConfiguration()
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            do {
-                let arc = try await MLModel.load(contentsOf: arcURL, configuration: config)
-                let swap = try await MLModel.load(contentsOf: swapURL, configuration: config)
-                self.updateLoadedState(arc: arc, swap: swap, ready: true, message: "HyperSwap-256 Metal GPU Active")
-            } catch {
-                let fallback = MLModelConfiguration()
-                fallback.computeUnits = .all
-                fallback.allowLowPrecisionAccumulationOnGPU = true
-                do {
-                    let arc = try await MLModel.load(contentsOf: arcURL, configuration: fallback)
-                    let swap = try await MLModel.load(contentsOf: swapURL, configuration: fallback)
-                    self.updateLoadedState(arc: arc, swap: swap, ready: true, message: "HyperSwap-256 CoreML Active")
-                } catch {
-                    self.updateLoadedState(arc: nil, swap: nil, ready: false, message: "Neural load error: \(error.localizedDescription)")
-                }
-            }
+        swapLoadQueue.async { [weak self] in
+            _ = self?.loadHyperSwapOnQueue()
         }
     }
 
-    public func ensureLoadedSync() -> Bool {
+    public func ensureArcFaceLoadedSync() -> Bool {
         lock.lock()
-        if isReady {
+        if arcFaceModel != nil, isArcFaceReady {
             lock.unlock()
             return true
         }
         lock.unlock()
 
-        guard let arcURL = modelManager.resolveCompiledModelURL(resourceName: "ArcFaceEmbedder"),
-              let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256") else {
+        return arcLoadQueue.sync {
+            loadArcFaceOnQueue()
+        }
+    }
+
+    private func loadArcFaceOnQueue() -> Bool {
+        lock.lock()
+        if arcFaceModel != nil, isArcFaceReady {
+            lock.unlock()
+            return true
+        }
+        isLoadingArcFace = true
+        if !isReady {
+            loadStatusMessage = "Loading ArcFace Embedder..."
+        }
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            isLoadingArcFace = false
+            lock.unlock()
+        }
+
+        guard let arcURL = modelManager.resolveCompiledModelURL(resourceName: "ArcFaceEmbedder") else {
+            lock.lock()
+            loadStatusMessage = "ArcFaceEmbedder.mlmodelc missing from bundle."
+            lock.unlock()
             return false
         }
-        let config = makeOptimalConfiguration()
+
         do {
-            let loadedArc = try MLModel(contentsOf: arcURL, configuration: config)
-            let loadedSwap = try MLModel(contentsOf: swapURL, configuration: config)
-            updateLoadedState(arc: loadedArc, swap: loadedSwap, ready: true, message: "HyperSwap-256 Metal GPU Active")
+            let loadedArc = try MLModel(contentsOf: arcURL, configuration: makeArcFaceConfiguration())
+            lock.lock()
+            self.arcFaceModel = loadedArc
+            self.isArcFaceReady = true
+            if !self.isReady {
+                self.loadStatusMessage = "ArcFace Ready • Loading HyperSwap-256..."
+            }
+            lock.unlock()
             return true
         } catch {
+            lock.lock()
+            self.loadStatusMessage = "ArcFace load error: \(error.localizedDescription)"
+            lock.unlock()
             return false
         }
     }
 
-    /// Computes the 512-D L2-normalized ArcFace identity vector once when importing a source face photo.
+    public func ensureHyperSwapLoadedSync() -> Bool {
+        lock.lock()
+        if hyperSwapModel != nil, isReady {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        return swapLoadQueue.sync {
+            loadHyperSwapOnQueue()
+        }
+    }
+
+    private func loadHyperSwapOnQueue() -> Bool {
+        lock.lock()
+        if hyperSwapModel != nil, isReady {
+            lock.unlock()
+            return true
+        }
+        isLoadingHyperSwap = true
+        loadStatusMessage = "Loading HyperSwap-256 Engine..."
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            isLoadingHyperSwap = false
+            lock.unlock()
+        }
+
+        guard let swapURL = modelManager.resolveCompiledModelURL(resourceName: "HyperSwap256") else {
+            lock.lock()
+            loadStatusMessage = "HyperSwap256.mlmodelc missing from bundle."
+            lock.unlock()
+            return false
+        }
+
+        let modeLabel = preferMetalGPU ? "Metal GPU" : "ANE+GPU"
+        do {
+            let loadedSwap = try MLModel(contentsOf: swapURL, configuration: makeHyperSwapConfiguration())
+            lock.lock()
+            self.hyperSwapModel = loadedSwap
+            self.isReady = true
+            self.loadStatusMessage = "HyperSwap-256 \(modeLabel) Ready"
+            self.lastInferenceError = nil
+            lock.unlock()
+            return true
+        } catch {
+            let fallbackConfig = MLModelConfiguration()
+            fallbackConfig.computeUnits = .all
+            fallbackConfig.allowLowPrecisionAccumulationOnGPU = true
+            do {
+                let loadedSwap = try MLModel(contentsOf: swapURL, configuration: fallbackConfig)
+                lock.lock()
+                self.hyperSwapModel = loadedSwap
+                self.isReady = true
+                self.loadStatusMessage = "HyperSwap-256 Fallback Ready"
+                self.lastInferenceError = nil
+                lock.unlock()
+                return true
+            } catch {
+                lock.lock()
+                self.isReady = false
+                self.loadStatusMessage = "HyperSwap-256 load error: \(error.localizedDescription)"
+                self.lastInferenceError = error.localizedDescription
+                lock.unlock()
+                return false
+            }
+        }
+    }
+
+    public func ensureLoadedSync() -> Bool {
+        let arcOK = ensureArcFaceLoadedSync()
+        let swapOK = ensureHyperSwapLoadedSync()
+        return arcOK && swapOK
+    }
+
+    /// Computes the 512-D L2-normalized ArcFace identity vector (only requires lightweight `ArcFaceEmbedder`).
     public func extractSourceLatent(cgImage: CGImage, face: TrackedFace) -> [Float]? {
-        guard ensureLoadedSync() else { return nil }
+        guard ensureArcFaceLoadedSync() else { return nil }
         lock.lock()
         let model = arcFaceModel
         lock.unlock()
@@ -182,12 +272,14 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
             }
             return readFloats(from: multi, count: 512)
         } catch {
+            lock.lock()
+            lastInferenceError = "ArcFace inference failed: \(error.localizedDescription)"
+            lock.unlock()
             return nil
         }
     }
 
-    /// Non-blocking real-time inference: drops request immediately if GPU is busy with the previous frame.
-    /// Pairs the exact `pixelBuffer` and `m256` with the output patch for zero-lag synchronized rendering.
+    /// Non-blocking real-time inference: drops request immediately if engine is still loading or busy.
     public func submitRealtimeSwapIfIdle(
         pixelBuffer: CVPixelBuffer,
         liveFace: TrackedFace,
@@ -197,7 +289,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         guard mask.sourceLatent512.count == 512 else { return }
 
         lock.lock()
-        guard isReady, !isBusy else {
+        guard hyperSwapModel != nil, !isBusy else {
             lock.unlock()
             return
         }
@@ -255,7 +347,7 @@ public final class NeuralFaceSwapEngine: @unchecked Sendable {
         face: TrackedFace,
         mask: CustomCharacterMask
     ) -> (rgba256: [UInt8], matrix256: AffineMatrix2x3)? {
-        guard mask.sourceLatent512.count == 512, ensureLoadedSync() else { return nil }
+        guard mask.sourceLatent512.count == 512, ensureHyperSwapLoadedSync() else { return nil }
         guard let kps5 = aligner.extractFiveKeypoints(from: face, imageWidth: cgImage.width, imageHeight: cgImage.height) else {
             return nil
         }

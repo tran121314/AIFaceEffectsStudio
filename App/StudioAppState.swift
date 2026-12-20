@@ -149,9 +149,10 @@ public final class StudioAppState: ObservableObject {
         trackingCoordinator.processIfIdle(packet: packet) { [weak self] faces, trackMs in
             bridge.updateTrackedFaces(faces)
 
-            // 3. Non-blocking Metal GPU HyperSwap-256 face synthesis (drops if GPU busy)
-            if activeConfig.avatarEffect == .customCharacterMask,
-               let activeMask = activeConfig.activeCustomMask,
+            let currentConfig = bridge.currentConfiguration()
+            // 3. Non-blocking HyperSwap-256 face synthesis (drops if busy)
+            if currentConfig.avatarEffect == .customCharacterMask,
+               let activeMask = currentConfig.activeCustomMask,
                activeMask.hasNeuralEmbedding,
                let primaryFace = faces.first {
                 neural.submitRealtimeSwapIfIdle(
@@ -209,29 +210,51 @@ public final class StudioAppState: ObservableObject {
         }
     }
 
-    /// Imports any person/character face off the main thread, extracts its 512-D ArcFace identity, and activates HyperSwap-256.
+    /// Imports any person/character face with instant thumbnail insertion (<50ms) and async ArcFace 512-D extraction.
     public func importAndActivateCustomCharacter(image: UIImage, name: String) {
-        statusBanner = "Preparing AI face identity..."
+        statusBanner = "Detecting face..."
         let importer = customMaskImporter
+        let neural = neuralSwapEngine
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let imported = try importer.importCharacterGraphic(from: image, name: name)
+                let prepared = try importer.prepareFaceThumbnailOnly(from: image, name: name)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.customCharacterMasks.insert(imported.mask, at: 0)
+                    self.customCharacterMasks.insert(prepared.mask, at: 0)
                     try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
-                    if let cg = imported.previewImage.cgImage {
-                        self.metalEngine?.registerCustomMaskTexture(id: imported.mask.id.uuidString, cgImage: cg)
+                    if let cg = prepared.previewImage.cgImage {
+                        self.metalEngine?.registerCustomMaskTexture(id: prepared.mask.id.uuidString, cgImage: cg)
                     }
                     self.renderBridge.clearNeuralPatch()
-                    self.effectConfig.activeCustomMask = imported.mask
+                    self.effectConfig.activeCustomMask = prepared.mask
                     self.effectConfig.avatarEffect = .customCharacterMask
                     self.storageUsageBytes = self.storageManager.totalStorageBytes()
-                    if imported.mask.hasNeuralEmbedding {
-                        self.statusBanner = "HyperSwap-256 HD AI Active: '\(imported.mask.name)'"
-                    } else {
-                        self.statusBanner = "No neural embedding (\(self.neuralSwapEngine.loadStatusMessage))"
+                    self.statusBanner = prepared.detectedFace != nil
+                        ? "Extracting ArcFace AI identity..."
+                        : "No face detected in photo."
+                }
+
+                guard let croppedCG = prepared.previewImage.cgImage,
+                      let face = prepared.detectedFace,
+                      let latent = neural.extractSourceLatent(cgImage: croppedCG, face: face) else {
+                    return
+                }
+
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    var updated = prepared.mask
+                    updated.sourceLatent512 = latent
+                    if let idx = self.customCharacterMasks.firstIndex(where: { $0.id == prepared.mask.id }) {
+                        self.customCharacterMasks[idx] = updated
+                        try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
                     }
+                    if self.effectConfig.activeCustomMask?.id == prepared.mask.id {
+                        self.effectConfig.activeCustomMask = updated
+                        self.effectConfig.avatarEffect = .customCharacterMask
+                    }
+                    self.statusBanner = neural.isReady
+                        ? "HyperSwap-256 HD AI Active: '\(updated.name)'"
+                        : "Identity ready • \(neural.loadStatusMessage)"
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -242,19 +265,40 @@ public final class StudioAppState: ObservableObject {
     }
 
     public func selectCustomCharacter(_ mask: CustomCharacterMask) {
-        let upgraded = customMaskImporter.upgradeMaskWithNeuralLatentIfNeeded(mask)
-        if upgraded != mask, let idx = customCharacterMasks.firstIndex(where: { $0.id == mask.id }) {
-            customCharacterMasks[idx] = upgraded
-            try? storageManager.saveCustomMasksIndex(customCharacterMasks)
-        }
         renderBridge.clearNeuralPatch()
-        effectConfig.activeCustomMask = upgraded
+        effectConfig.activeCustomMask = mask
         effectConfig.avatarEffect = .customCharacterMask
-        if let cg = customMaskImporter.loadMaskCGImage(for: upgraded) {
-            metalEngine?.registerCustomMaskTexture(id: upgraded.id.uuidString, cgImage: cg)
+        if let cg = customMaskImporter.loadMaskCGImage(for: mask) {
+            metalEngine?.registerCustomMaskTexture(id: mask.id.uuidString, cgImage: cg)
         }
-        if upgraded.hasNeuralEmbedding {
-            statusBanner = "HyperSwap-256 HD AI: '\(upgraded.name)'"
+        if mask.hasNeuralEmbedding {
+            statusBanner = neuralSwapEngine.isReady
+                ? "HyperSwap-256 HD AI: '\(mask.name)'"
+                : "Selected '\(mask.name)' • \(neuralSwapEngine.loadStatusMessage)"
+        } else {
+            let importer = customMaskImporter
+            let neural = neuralSwapEngine
+            statusBanner = "Extracting ArcFace AI identity..."
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let upgraded = importer.upgradeMaskWithNeuralLatentIfNeeded(mask)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if upgraded.hasNeuralEmbedding {
+                        if let idx = self.customCharacterMasks.firstIndex(where: { $0.id == mask.id }) {
+                            self.customCharacterMasks[idx] = upgraded
+                            try? self.storageManager.saveCustomMasksIndex(self.customCharacterMasks)
+                        }
+                        if self.effectConfig.activeCustomMask?.id == mask.id {
+                            self.effectConfig.activeCustomMask = upgraded
+                        }
+                        self.statusBanner = neural.isReady
+                            ? "HyperSwap-256 HD AI: '\(upgraded.name)'"
+                            : "Identity ready • \(neural.loadStatusMessage)"
+                    } else {
+                        self.statusBanner = "Could not detect face for AI swap."
+                    }
+                }
+            }
         }
     }
 

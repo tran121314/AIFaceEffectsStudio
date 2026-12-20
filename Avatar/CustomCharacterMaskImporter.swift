@@ -20,10 +20,11 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
         self.neuralEngine = neuralEngine
     }
 
-    public func importCharacterGraphic(
+    /// Fast phase 1 (<40ms): Crops upright face & saves PNG immediately so thumbnail appears in UI at once.
+    public func prepareFaceThumbnailOnly(
         from image: UIImage,
         name: String
-    ) throws -> (mask: CustomCharacterMask, previewImage: UIImage) {
+    ) throws -> (mask: CustomCharacterMask, previewImage: UIImage, detectedFace: TrackedFace?) {
         let uprightImage = image.normalizedUpImage(maxDimension: 1800)
         guard let uprightCG = uprightImage.cgImage else {
             throw NSError(domain: "CustomCharacterMaskImporter", code: -1, userInfo: [
@@ -62,24 +63,18 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
         var canonicalUVs: [SIMD2<Float>] = []
         var hasLandmarks = false
         var mouthOpenRatio: Float = 0.0
-        var latent512: [Float] = []
+        var bestCropFace: TrackedFace?
 
         if let croppedCG = preparedImage.cgImage {
             let cropFaces = visionTracker.detect(in: croppedCG, orientation: .up)
-            let bestCropFace = cropFaces.max { a, b in
+            bestCropFace = cropFaces.max { a, b in
                 (a.boundingBox.width * a.boundingBox.height) < (b.boundingBox.width * b.boundingBox.height)
             }
-            if let bestCropFace {
-                // 1. Primary AI Path: Extract 512-D ArcFace + emap identity latent vector for InSwapper-128 ANE
-                if let extractedLatent = neuralEngine.extractSourceLatent(cgImage: croppedCG, face: bestCropFace) {
-                    latent512 = extractedLatent
-                }
-                // 2. Also store 90 canonical UVs as instant fallback before first ANE frame arrives
-                if let extracted90 = morpher.extractCanonical90Points(from: bestCropFace, featherInset: 0.16) {
-                    canonicalUVs = extracted90
-                    hasLandmarks = true
-                    mouthOpenRatio = bestCropFace.expressions.jawOpen
-                }
+            if let bestCropFace,
+               let extracted90 = morpher.extractCanonical90Points(from: bestCropFace, featherInset: 0.16) {
+                canonicalUVs = extracted90
+                hasLandmarks = true
+                mouthOpenRatio = bestCropFace.expressions.jawOpen
             }
         }
 
@@ -100,9 +95,23 @@ public final class CustomCharacterMaskImporter: @unchecked Sendable {
             hasCanonicalLandmarks: hasLandmarks,
             sourceCanonicalUVs: canonicalUVs,
             sourceMouthOpenRatio: mouthOpenRatio,
-            sourceLatent512: latent512
+            sourceLatent512: []
         )
-        return (mask, preparedImage)
+        return (mask, preparedImage, bestCropFace)
+    }
+
+    public func importCharacterGraphic(
+        from image: UIImage,
+        name: String
+    ) throws -> (mask: CustomCharacterMask, previewImage: UIImage) {
+        let prepared = try prepareFaceThumbnailOnly(from: image, name: name)
+        var mask = prepared.mask
+        if let croppedCG = prepared.previewImage.cgImage,
+           let face = prepared.detectedFace,
+           let extractedLatent = neuralEngine.extractSourceLatent(cgImage: croppedCG, face: face) {
+            mask.sourceLatent512 = extractedLatent
+        }
+        return (mask, prepared.previewImage)
     }
 
     /// Backfills the 512-D ArcFace neural embedding for previously imported masks if missing.

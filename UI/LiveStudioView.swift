@@ -57,10 +57,18 @@ public struct LiveStudioView: View {
         .onDisappear { appState.stopLiveStudio() }
         .onChange(of: quickCharacterPickerItem) { newItem in
             guard let newItem else { return }
-            Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self),
-                   let uiImage = UIImage(data: data) {
+            appState.statusBanner = "Loading selected photo..."
+            Task { @MainActor in
+                defer { quickCharacterPickerItem = nil }
+                do {
+                    guard let data = try await newItem.loadTransferable(type: Data.self),
+                          let uiImage = UIImage(data: data) else {
+                        appState.statusBanner = "Could not decode selected image."
+                        return
+                    }
                     appState.importAndActivateCustomCharacter(image: uiImage, name: "Face \(appState.customCharacterMasks.count + 1)")
+                } catch {
+                    appState.statusBanner = "Photo picker failed: \(error.localizedDescription)"
                 }
             }
         }

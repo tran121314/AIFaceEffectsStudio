@@ -41,7 +41,7 @@ public struct AvatarStudioView: View {
                                                 .font(.caption.bold())
                                                 .foregroundColor(.white)
                                                 .lineLimit(1)
-                                            Text(mask.hasNeuralEmbedding ? "InSwapper AI" : (mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker"))
+                                            Text(mask.hasNeuralEmbedding ? "HyperSwap AI" : (mask.hasCanonicalLandmarks ? "90-Pt Morph" : "AR Sticker"))
                                                 .font(.caption2.bold())
                                                 .foregroundColor(mask.hasNeuralEmbedding ? .cyan : (mask.hasCanonicalLandmarks ? .green : .orange))
                                         }
@@ -119,12 +119,20 @@ public struct AvatarStudioView: View {
             .navigationTitle("Avatar Studio")
             .onChange(of: selectedCharacterItem) { item in
                 guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self),
-                       let uiImage = UIImage(data: data) {
+                appState.statusBanner = "Loading selected photo..."
+                Task { @MainActor in
+                    defer { selectedCharacterItem = nil }
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self),
+                              let uiImage = UIImage(data: data) else {
+                            appState.statusBanner = "Could not decode selected image."
+                            return
+                        }
                         let title = customCharacterName.isEmpty ? "Face \(appState.customCharacterMasks.count + 1)" : customCharacterName
                         appState.importAndActivateCustomCharacter(image: uiImage, name: title)
                         customCharacterName = ""
+                    } catch {
+                        appState.statusBanner = "Photo picker failed: \(error.localizedDescription)"
                     }
                 }
             }

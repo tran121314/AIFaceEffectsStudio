@@ -5,7 +5,7 @@ public struct SettingsView: View {
     @ObservedObject public var appState: StudioAppState
     @State private var confirmWipe = false
     @State private var showModelImporter = false
-    @State private var preferMetalGPU: Bool = true
+    @State private var preferMetalGPU: Bool = false
     @State private var compileStatus: String?
 
     public init(appState: StudioAppState) {
@@ -43,7 +43,7 @@ public struct SettingsView: View {
                 Section("Core ML Hardware Acceleration") {
                     LabeledContent("Engine Status", value: appState.neuralSwapEngine.loadStatusMessage)
 
-                    Toggle("Dedicated Metal GPU (.cpuAndGPU)", isOn: $preferMetalGPU)
+                    Toggle("Force Metal GPU Only (.cpuAndGPU)", isOn: $preferMetalGPU)
                         .onChange(of: preferMetalGPU) { newValue in
                             appState.neuralSwapEngine.preferMetalGPU = newValue
                             appState.neuralSwapEngine.reloadModels()
