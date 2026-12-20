@@ -177,11 +177,18 @@ def main() -> int:
             self.beta2.bias.data.copy_(b2[1024:])
 
         def forward(self, x: torch.Tensor, sourceLatent4D: torch.Tensor) -> torch.Tensor:
-            h = F.instance_norm(self.conv1(ane_reflect_pad1(x)), eps=1e-4)
+            c1 = self.conv1(ane_reflect_pad1(x))
+            mu1 = c1.mean(dim=(2, 3), keepdim=True)
+            d1 = c1 - mu1
+            h = d1 * torch.rsqrt((d1 * d1).mean(dim=(2, 3), keepdim=True) + 1e-5)
             h = F.relu(h * self.gamma1(sourceLatent4D) + self.beta1(sourceLatent4D))
-            h = F.instance_norm(self.conv2(ane_reflect_pad1(h)), eps=1e-4)
-            h = h * self.gamma2(sourceLatent4D) + self.beta2(sourceLatent4D)
-            return x + h
+
+            c2 = self.conv2(ane_reflect_pad1(h))
+            mu2 = c2.mean(dim=(2, 3), keepdim=True)
+            d2 = c2 - mu2
+            h2 = d2 * torch.rsqrt((d2 * d2).mean(dim=(2, 3), keepdim=True) + 1e-5)
+            h2 = h2 * self.gamma2(sourceLatent4D) + self.beta2(sourceLatent4D)
+            return x + h2
 
     class InSwapper128ANE(nn.Module):
         def __init__(self, w_dict: dict, scale: float):
@@ -235,9 +242,11 @@ def main() -> int:
             x = torch.tanh(self.out_conv(ane_reflect_pad3(x)))
             return torch.clamp((x + 1.0) * 0.5, 0.0, 1.0)
 
-    # Exact unscaled FP32 reference vs 1/64-scaled pure FP16 ANE module
+    # Exact unscaled FP32 reference vs 1/16-scaled pure FP16 ANE module:
+    # At scale=1/16 (scale^2 = 1/256): max (x-mu)^2 = 1,948,891 / 256 = 7,613 (<< 65,504 FP16 max),
+    # and min variance = 7.83 / 256 = 0.0306 (>> eps=1e-5, zero epsilon damping bias!).
     ref_fp32_net = InSwapper128ANE(weights, scale=1.0).eval()
-    ane_scaled_net = InSwapper128ANE(weights, scale=1.0 / 64.0).eval()
+    ane_scaled_net = InSwapper128ANE(weights, scale=1.0 / 16.0).eval()
 
     test_rgb_128 = np.random.RandomState(99).randint(30, 225, size=(128, 128, 3), dtype=np.uint8)
     test_tensor_128 = torch.from_numpy(test_rgb_128.astype(np.float32).transpose(2, 0, 1)[None] / 255.0)
